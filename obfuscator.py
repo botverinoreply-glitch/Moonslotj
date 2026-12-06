@@ -1,794 +1,1401 @@
 #!/usr/bin/env python3
-# full_obf_v3.py — Luraph-style + 25ms anti-tamper + no-XOR VM
-import re, random, argparse, sys
+# obfuscator.py — Luau VM obfuscator
+# CFF + math-code + silent anti-logger + anti-tamper + new anti-env
+import re, random, argparse, base64
 
-HEADER = "-- [[ protected // luraph-style // 25ms anti-tamper // executor-only ]]\n"
-BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
-POOL_COUNT = 8
-ANCHOR_SYMBOLS = list("@#$%&*+-=!?~^<>|/\\:;")
+# ─── Lexer ──────────────────────────────────────────────────────────────────
+TOKEN_RE = re.compile(r'''
+    (?P<WS>\s+)
+  | (?P<COMMENT>--\[\[.*?\]\]|--[^\n]*)
+  | (?P<STRING>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')
+  | (?P<NUMBER>\d+\.\d+|\d+)
+  | (?P<NAME>[A-Za-z_][A-Za-z0-9_]*)
+  | (?P<OP>==|~=|<=|>=|\.\.|[-+*/%^#<>=(){}\[\];:,\.])
+''', re.VERBOSE | re.DOTALL)
+KEYWORDS = {'local','if','then','else','elseif','end','while','do','for','in',
+            'function','return','true','false','nil','and','or','not',
+            'repeat','until','break'}
 
-# ══════════ 25MS ANTI-TAMPER — fuente exacta ══════════
-ANTI_TAMPER_25MS = r'''
-local env = getfenv and getfenv() or _ENV
-local AntiTamper = {}
-local failures = {}
+class Token:
+    __slots__=('t','v')
+    def __init__(s,t,v): s.t=t; s.v=v
+    def __repr__(s): return f'Token({s.t},{s.v!r})'
 
-local function resetFailures()
-	for i = #failures, 1, -1 do
-		failures[i] = nil
-	end
-end
+def lex(src):
+    toks,pos=[],0
+    while pos<len(src):
+        m=TOKEN_RE.match(src,pos)
+        if not m: raise SyntaxError(f'Bad char at {pos}')
+        kind,val=m.lastgroup,m.group(); pos=m.end()
+        if kind in ('WS','COMMENT'): continue
+        if kind=='NAME' and val in KEYWORDS: toks.append(Token('KW',val))
+        elif kind=='STRING': toks.append(Token('STRING',val[1:-1]))
+        elif kind=='NUMBER': toks.append(Token('NUMBER',float(val) if '.' in val else int(val)))
+        elif kind=='NAME': toks.append(Token('NAME',val))
+        else: toks.append(Token('OP',val))
+    toks.append(Token('EOF','<eof>'))
+    return toks
 
-local function fail(name, detail)
-	if detail ~= nil then
-		failures[#failures + 1] = string.format("%s: %s", name, tostring(detail))
-	else
-		failures[#failures + 1] = name
-	end
-end
+# ─── AST ────────────────────────────────────────────────────────────────────
+class Node: pass
+class Num(Node):
+    def __init__(s,v): s.v=v
+class Str(Node):
+    def __init__(s,v): s.v=v
+class Bool(Node):
+    def __init__(s,v): s.v=v
+class Nil(Node): pass
+class Name(Node):
+    def __init__(s,n): s.n=n
+class BinOp(Node):
+    def __init__(s,op,l,r): s.op,s.l,s.r=op,l,r
+class UnOp(Node):
+    def __init__(s,op,e): s.op,s.e=op,e
+class Call(Node):
+    def __init__(s,fn,args): s.fn,s.args=fn,args
+class Assign(Node):
+    def __init__(s,names,vals): s.names,s.vals=names,vals
+class Local(Node):
+    def __init__(s,names,vals): s.names,s.vals=names,vals
+class If(Node):
+    def __init__(s,c,b,o): s.cond,s.body,s.orelse=c,b,o
+class While(Node):
+    def __init__(s,c,b): s.cond,s.body=c,b
+class Block(Node):
+    def __init__(s,stmts): s.stmts=stmts
+class Return(Node):
+    def __init__(s,exprs): s.exprs=exprs
 
-local function expectOk(name, fn)
-	local ok, result = pcall(fn)
-	if not ok then
-		fail(name, result)
-		return false, result
-	end
-	return true, result
-end
+class Parser:
+    def __init__(s,toks): s.toks=toks; s.i=0
+    def peek(s): return s.toks[s.i]
+    def eat(s,t=None,v=None):
+        tok=s.toks[s.i]
+        if t and tok.t!=t: raise SyntaxError(f'Expected {t}, got {tok}')
+        if v and tok.v!=v: raise SyntaxError(f'Expected {v!r}, got {tok}')
+        s.i+=1; return tok
+    def accept(s,t=None,v=None):
+        tok=s.toks[s.i]
+        if t and tok.t!=t: return None
+        if v and tok.v!=v: return None
+        s.i+=1; return tok
+    def parse(s):
+        stmts=[]
+        while s.peek().t!='EOF':
+            st=s.stmt()
+            if st: stmts.append(st)
+        return Block(stmts)
+    def stmt(s):
+        t=s.peek()
+        if t.t=='KW' and t.v=='local': return s.local_stmt()
+        if t.t=='KW' and t.v=='if': return s.if_stmt()
+        if t.t=='KW' and t.v=='while': return s.while_stmt()
+        if t.t=='KW' and t.v=='return':
+            s.eat(); exprs=[]
+            if s.peek().t!='EOF' and s.peek().v!='end':
+                exprs.append(s.expr())
+                while s.accept(t='OP',v=','): exprs.append(s.expr())
+            return Return(exprs)
+        if t.t=='NAME':
+            save=s.i; name=s.eat('NAME').v
+            if s.accept(t='OP',v='='):
+                vals=[s.expr()]
+                while s.accept(t='OP',v=','): vals.append(s.expr())
+                return Assign([name],vals)
+            s.i=save
+        return s.expr()
+    def local_stmt(s):
+        s.eat('KW','local')
+        names=[s.eat('NAME').v]
+        while s.accept(t='OP',v=','): names.append(s.eat('NAME').v)
+        vals=[]
+        if s.accept(t='OP',v='='):
+            vals=[s.expr()]
+            while s.accept(t='OP',v=','): vals.append(s.expr())
+        return Local(names,vals)
+    def if_stmt(s):
+        s.eat('KW','if'); cond=s.expr(); s.eat('KW','then')
+        body=[]
+        while s.peek().t!='EOF' and not (s.peek().t=='KW' and s.peek().v in ('end','else','elseif')):
+            st=s.stmt()
+            if st: body.append(st)
+        orelse=[]
+        if s.accept(t='KW',v='else'):
+            while s.peek().t!='EOF' and not (s.peek().t=='KW' and s.peek().v=='end'):
+                st=s.stmt()
+                if st: orelse.append(st)
+        s.eat('KW','end')
+        return If(cond,Block(body),Block(orelse))
+    def while_stmt(s):
+        s.eat('KW','while'); cond=s.expr(); s.eat('KW','do')
+        body=[]
+        while s.peek().t!='EOF' and not (s.peek().t=='KW' and s.peek().v=='end'):
+            st=s.stmt()
+            if st: body.append(st)
+        s.eat('KW','end')
+        return While(cond,Block(body))
+    def expr(s): return s.or_expr()
+    def or_expr(s):
+        l=s.and_expr()
+        while s.peek().t=='KW' and s.peek().v=='or':
+            s.eat(); l=BinOp('or',l,s.and_expr())
+        return l
+    def and_expr(s):
+        l=s.cmp_expr()
+        while s.peek().t=='KW' and s.peek().v=='and':
+            s.eat(); l=BinOp('and',l,s.cmp_expr())
+        return l
+    def cmp_expr(s):
+        l=s.add_expr()
+        while True:
+            op=s.peek()
+            if op.t=='OP' and op.v in ('==','~=','<','>','<=','>='):
+                s.eat(); l=BinOp(op.v,l,s.add_expr())
+            else: break
+        return l
+    def add_expr(s):
+        l=s.mul_expr()
+        while s.peek().t=='OP' and s.peek().v in ('+','-'):
+            op=s.eat().v; l=BinOp(op,l,s.mul_expr())
+        return l
+    def mul_expr(s):
+        l=s.unary()
+        while s.peek().t=='OP' and s.peek().v in ('*','/','%'):
+            op=s.eat().v; l=BinOp(op,l,s.unary())
+        return l
+    def unary(s):
+        if s.peek().t=='OP' and s.peek().v=='-':
+            s.eat(); return UnOp('-',s.unary())
+        if s.peek().t=='KW' and s.peek().v=='not':
+            s.eat(); return UnOp('not',s.unary())
+        return s.postfix()
+    def postfix(s):
+        e=s.primary()
+        while s.peek().t=='OP' and s.peek().v=='(':
+            s.eat(); args=[]
+            if not (s.peek().t=='OP' and s.peek().v==')'):
+                args.append(s.expr())
+                while s.accept(t='OP',v=','): args.append(s.expr())
+            s.eat('OP',')'); e=Call(e,args)
+        return e
+    def primary(s):
+        t=s.peek()
+        if t.t=='NUMBER': s.eat(); return Num(t.v)
+        if t.t=='STRING': s.eat(); return Str(t.v)
+        if t.t=='KW' and t.v=='true': s.eat(); return Bool(True)
+        if t.t=='KW' and t.v=='false': s.eat(); return Bool(False)
+        if t.t=='KW' and t.v=='nil': s.eat(); return Nil()
+        if t.t=='NAME': s.eat(); return Name(t.v)
+        if t.t=='OP' and t.v=='(':
+            s.eat(); e=s.expr(); s.eat('OP',')'); return e
+        raise SyntaxError(f'Unexpected token {t}')
 
-local function expectError(name, fn)
-	local ok, result = pcall(fn)
-	if ok then
-		fail(name, "expected an error, but call succeeded")
-		return false
-	end
-	return true, result
-end
+# ─── String obfuscation ─────────────────────────────────────────────────────
+def xor_encrypt_string(s, key):
+    return bytes(ord(c) ^ key[i % len(key)] for i, c in enumerate(s))
 
-local function destroyIfInstance(obj)
-	if typeof(obj) == "Instance" then
-		pcall(function()
-			obj:Destroy()
-		end)
-	end
-end
+def obfuscate_string(s, rnd):
+    key = [rnd.randint(1, 255) for _ in range(rnd.randint(4, 12))]
+    enc = xor_encrypt_string(s, key)
+    payload = base64.b64encode(enc).decode('ascii')
+    return payload, key
 
-local function installMarker()
-	pcall(function()
-		local genv = getgenv and getgenv()
-		if type(genv) == "table" then
-			genv["25ms was here :)"] = function()
-			end
-		end
-	end)
-end
+# ─── Opcodes ────────────────────────────────────────────────────────────────
+OP_NAMES = [
+    'LOADK','LOADN','STORE','POP','ADD','SUB','MUL','DIV','MOD',
+    'EQ','NE','LT','LE','GT','GE','NOT','NEG',
+    'CALL','JMP','JMPF','RETURN','HALT',
+    'CHKENV','CHKTRAP','NOP','AND','OR','JMPT','JMPF_SC',
+]
+ARG_COUNTS = {
+    'LOADK':1,'LOADN':1,'STORE':1,'POP':0,
+    'ADD':0,'SUB':0,'MUL':0,'DIV':0,'MOD':0,
+    'EQ':0,'NE':0,'LT':0,'LE':0,'GT':0,'GE':0,
+    'NOT':0,'NEG':0,'CALL':2,'JMP':1,'JMPF':1,'RETURN':1,'HALT':0,
+    'CHKENV':1,'CHKTRAP':1,'NOP':0,'AND':0,'OR':0,'JMPT':1,'JMPF_SC':1,
+}
 
-local function getLoader()
-	local loader = loadstring or load
-	if type(loader) == "function" then
-		return loader
-	end
-	return nil
-end
+# ─── Compiler ───────────────────────────────────────────────────────────────
+class Compiler:
+    def __init__(s, seed):
+        s.seed=seed; rnd=random.Random(seed); s.rnd=rnd
+        s.op_id={}; ids=list(range(1,250)); rnd.shuffle(ids)
+        for i,name in enumerate(OP_NAMES): s.op_id[name]=ids[i]
+        s.consts=[]; s.const_idx={}; s.instrs=[]
 
-local function getPcallErrorLine(loader, source)
-	local okCompile, chunkOrErr = pcall(loader, source)
-	if not okCompile or type(chunkOrErr) ~= "function" then
-		return nil, "compile failed"
-	end
-	local okRun, pcallOk, pcallErr = pcall(chunkOrErr)
-	if not okRun then
-		return nil, "chunk crashed before returning"
-	end
-	if pcallOk ~= false then
-		return nil, "expected inner pcall to fail"
-	end
-	local line = tonumber(tostring(pcallErr):match(":(%d+):"))
-	if not line then
-		return nil, "could not parse line from error"
-	end
-	return line
-end
+    def const(s, val):
+        if isinstance(val, str):
+            payload,key=obfuscate_string(val,s.rnd)
+            key_repr='{'+','.join(str(k) for k in key)+'}'
+            return s.const_raw(('__STR_DEC__',payload,key_repr))
+        key=repr(val)
+        if key in s.const_idx: return s.const_idx[key]
+        idx=len(s.consts); s.consts.append(val); s.const_idx[key]=idx; return idx
 
-local function checkLoaderFingerprint()
-	local loader = getLoader()
-	if not loader then
-		return true
-	end
-	local line1, err1 = getPcallErrorLine(loader, [[
-return pcall(function()
-	return 1 / "abc"
-end)
-]])
-	local line2, err2 = getPcallErrorLine(loader, [[
+    def const_raw(s, val):
+        key=repr(val)
+        if key in s.const_idx: return s.const_idx[key]
+        idx=len(s.consts); s.consts.append(val); s.const_idx[key]=idx; return idx
 
-return pcall(function()
-	return 1 / "abc"
-end)
-]])
-	if not line1 then
-		fail("loader fingerprint", err1)
-		return false
-	end
-	if not line2 then
-		fail("loader fingerprint", err2)
-		return false
-	end
-	if line2 ~= line1 + 1 then
-		fail("loader fingerprint", string.format("unexpected line delta (%d -> %d)", line1, line2))
-		return false
-	end
-	return true
-end
+    def emit(s, name, *args):
+        s.instrs.append(s.op_id[name])
+        for a in args: s.instrs.append(a & 0xFF)
 
-local function checkDebugApi()
-	local infoFn = debug and (debug.getinfo or debug.info)
-	if type(infoFn) ~= "function" then
-		fail("debug api", "debug.getinfo/debug.info missing")
-		return false
-	end
-	return expectOk("debug api", function()
-		local probe = function()
-			return true
-		end
-		local result = infoFn(probe, "f")
-		if result == nil then
-			error("debug api returned nil")
-		end
-	end)
-end
+    def emit_math_const(s, n):
+        rnd=s.rnd
+        if not isinstance(n,int) or abs(n)>=100000:
+            s.emit('LOADK', s.const(n)); return
+        if n==0:
+            a=rnd.randint(1,500)
+            s.emit('LOADK',s.const(a)); s.emit('LOADK',s.const(a)); s.emit('SUB'); return
+        v=rnd.randint(0,3)
+        if v==0:
+            a=rnd.randint(-999,999)
+            s.emit('LOADK',s.const(n+a)); s.emit('LOADK',s.const(a)); s.emit('SUB')
+        elif v==1:
+            f=rnd.randint(2,50)
+            s.emit('LOADK',s.const(n*f)); s.emit('LOADK',s.const(f)); s.emit('DIV')
+        elif v==2:
+            a=rnd.randint(-999,999); b=rnd.randint(-999,999)
+            s.emit('LOADK',s.const(n+a)); s.emit('LOADK',s.const(a)); s.emit('SUB')
+            s.emit('LOADK',s.const(b)); s.emit('LOADK',s.const(b)); s.emit('SUB'); s.emit('ADD')
+        else:
+            m=rnd.randint(2,20); q,r=divmod(n,m)
+            s.emit('LOADK',s.const(q)); s.emit('LOADK',s.const(m)); s.emit('MUL')
+            s.emit('LOADK',s.const(r)); s.emit('ADD')
 
-local function checkTaskApi()
-	expectError("task.spawn(table)", function()
-		task.spawn({})
-	end)
-	expectOk("task.delay(function)", function()
-		local ran = false
-		local ev = Instance.new("BindableEvent")
-		task.delay(0, function()
-			ran = true
-			ev:Fire()
-		end)
-		ev.Event:Wait()
-		ev:Destroy()
-		if not ran then
-			error("delay callback never ran")
-		end
-	end)
-end
+    def emit_math_float(s, f):
+        a=1<<s.rnd.randint(2,10)
+        s.emit('LOADK',s.const(f*a)); s.emit('LOADK',s.const(a)); s.emit('DIV')
 
-local function checkRobloxApiSurface()
-	expectError("invalid workspace member call", function()
-		return workspace["subgmaballshaha"](workspace)
-	end)
-	expectError("invalid DataModel member access", function()
-		return game["__definitely_not_a_real_member__"](game)
-	end)
-	expectOk("fake service lookup", function()
-		local service = game:FindFirstChild("__DefinitelyNotARealService__")
-		if service ~= nil then
-			error("fake service unexpectedly exists")
-		end
-	end)
-	expectOk("fake class lookup", function()
-		local obj = workspace:FindFirstChildOfClass("__DefinitelyNotARealClass__")
-		if obj ~= nil then
-			error("fake class unexpectedly exists")
-		end
-	end)
-	expectOk("workspace children count", function()
-		local children = workspace:GetChildren()
-		local count = #children
-		local s = tostring(count)
-		local n = tonumber(s)
-		if type(count) ~= "number" or type(s) ~= "string" or type(n) ~= "number" then
-			error("children count conversion failed")
-		end
-	end)
-	expectOk("Instance.new(Part)", function()
-		local p1 = Instance.new("Part")
-		local p2 = Instance.new("Part")
-		destroyIfInstance(p1)
-		destroyIfInstance(p2)
-	end)
-end
+    def compile_block(s, block):
+        for st in block.stmts: s.compile_stmt(st)
 
-local function checkProxyMetatable()
-	if type(newproxy) ~= "function" then
-		return true
-	end
-	return expectOk("proxy/metatable", function()
-		local proxy = newproxy(true)
-		local mt = getmetatable(proxy)
-		if type(mt) ~= "table" then
-			error("proxy metatable missing")
-		end
-		local backing = {
-			Name = "probe",
-		}
-		mt.__index = backing
-		mt.__len = function()
-			return 1000159
-		end
-		mt.__metatable = false
-		if proxy.Name ~= "probe" then
-			error("__index probe failed")
-		end
-		if #proxy ~= 1000159 then
-			error("__len probe failed")
-		end
-	end)
-end
+    def compile_stmt(s, st):
+        if isinstance(st, Local):
+            for i,v in enumerate(st.vals):
+                s.compile_expr(v); s.emit('STORE', s.const(st.names[i]))
+            for n in st.names[len(st.vals):]:
+                s.emit('LOADK', s.const(None)); s.emit('STORE', s.const(n))
+        elif isinstance(st, Assign):
+            for i,v in enumerate(st.vals):
+                s.compile_expr(v); s.emit('STORE', s.const(st.names[i]))
+        elif isinstance(st, If):
+            s.compile_expr(st.cond)
+            jmp_else=len(s.instrs); s.emit('JMPF', 0)
+            s.compile_block(st.body)
+            if st.orelse.stmts:
+                jmp_end=len(s.instrs); s.emit('JMP', 0)
+                s.instrs[jmp_else+1]=len(s.instrs)
+                s.compile_block(st.orelse)
+                s.instrs[jmp_end+1]=len(s.instrs)
+            else:
+                s.instrs[jmp_else+1]=len(s.instrs)
+        elif isinstance(st, While):
+            loop_start=len(s.instrs)
+            s.compile_expr(st.cond)
+            jmp_out=len(s.instrs); s.emit('JMPF', 0)
+            s.compile_block(st.body)
+            s.emit('JMP', loop_start)
+            s.instrs[jmp_out+1]=len(s.instrs)
+        elif isinstance(st, Return):
+            for e in st.exprs: s.compile_expr(e)
+            s.emit('RETURN', len(st.exprs))
+        elif isinstance(st, Call):
+            s.compile_expr(st); s.emit('POP')
+        else:
+            s.compile_expr(st); s.emit('POP')
 
-function AntiTamper.Run()
-	resetFailures()
-	installMarker()
-	checkLoaderFingerprint()
-	checkDebugApi()
-	checkTaskApi()
-	checkRobloxApiSurface()
-	checkProxyMetatable()
-	return #failures == 0, failures
-end
+    def compile_expr(s, e):
+        if isinstance(e, Num):
+            if isinstance(e.v, int): s.emit_math_const(e.v)
+            else: s.emit_math_float(e.v)
+        elif isinstance(e, Str): s.emit('LOADK', s.const(e.v))
+        elif isinstance(e, Bool): s.emit('LOADK', s.const(e.v))
+        elif isinstance(e, Nil): s.emit('LOADK', s.const(None))
+        elif isinstance(e, Name): s.emit('LOADN', s.const(e.n))
+        elif isinstance(e, BinOp):
+            if e.op=='and':
+                s.compile_expr(e.l)
+                j=len(s.instrs); s.emit('JMPF_SC', 0)
+                s.compile_expr(e.r); s.instrs[j+1]=len(s.instrs)
+            elif e.op=='or':
+                s.compile_expr(e.l)
+                j=len(s.instrs); s.emit('JMPT', 0)
+                s.compile_expr(e.r); s.instrs[j+1]=len(s.instrs)
+            else:
+                s.compile_expr(e.l); s.compile_expr(e.r)
+                ops={'+':'ADD','-':'SUB','*':'MUL','/':'DIV','%':'MOD',
+                     '==':'EQ','~=':'NE','<':'LT','<=':'LE','>':'GT','>=':'GE'}
+                s.emit(ops[e.op])
+        elif isinstance(e, UnOp):
+            s.compile_expr(e.e); s.emit('NEG' if e.op=='-' else 'NOT')
+        elif isinstance(e, Call):
+            for a in e.args: s.compile_expr(a)
+            if isinstance(e.fn, Name):
+                s.emit('CALL', s.const(e.fn.n), len(e.args))
+            else:
+                raise NotImplementedError('complex call')
+        else:
+            raise NotImplementedError(type(e))
 
-return AntiTamper
-'''
+    def finish(s):
+        s.emit('HALT'); return s.instrs
 
-# ══════════ helpers ══════════
-def rname(used=None):
-    while True:
-        c = "_" + random.choice("abcdefghijklmnopqrstuvwxyz") \
-            + "".join(random.choice(BASE36) for _ in range(random.randint(2, 4))) \
-            + str(random.randint(10, 999))
-        if not used or c not in used:
-            if used is not None: used.add(c)
-            return c
+# ─── Silent anti-logger ─────────────────────────────────────────────────────
+def _esc(s):
+    out=[]
+    for c in s:
+        o=ord(c)
+        out.append(f'\\{o:03d}' if o<=255 else c)
+    return ''.join(out)
 
-def lua_quote(s):
-    esc = s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "")
-    return '"' + esc + '"'
+HARDENED_CHECKS = [
+    (1, '''
+    local __ok=pcall(function()
+      local __f=".__mst_"..tostring(math.random(1,1000000000))
+      writefile(__f,"67")
+      if readfile(__f)~="67" then error() end
+      if not isfile(__f) then error() end
+      delfile(__f)
+      if isfile(__f) then error() end
+    end)
+    if not __ok then break end
+    '''),
+    (2, f'''
+    if pcall(string.char,nil) then break end
+    if typeof(Vector3.new())~="{_esc("Vector3")}" then break end
+    if typeof(1)~="{_esc("number")}" then break end
+    if typeof("x")~="{_esc("string")}" then break end
+    if typeof(nil)~="{_esc("nil")}" then break end
+    if typeof(true)~="{_esc("boolean")}" then break end
+    '''),
+    (3, '''
+    if pcall(function()
+      local __e=game:GetService("EncodingService")
+      local __b=buffer.fromstring("x")
+      local __c=__e:CompressBuffer(__b,Enum.CompressionAlgorithm.Zstd,1)
+      if buffer.tostring(__e:DecompressBuffer(__c,Enum.CompressionAlgorithm.Zstd))~="x" then error() end
+    end) then break end
+    '''),
+    (4, f'''
+    local __n={{{",".join('"%s"' % _esc(x) for x in
+        ["Spy","__SPY__","___SPY___","Debugger","syn","krnl","Krnl","HexSpy","logger","__LOG__","intercept","getlogger"])}}}
+    local __bad=false
+    for __i=1,#__n do if rawget(_G,__n[__i])~=nil then __bad=true break end end
+    if __bad then break end
+    for __k in pairs(_G) do
+      if type(__k)=="string"
+        and (string.find(__k,"[Ss]py") or string.find(__k,"[Ll]ogger") or string.find(__k,"[Dd]ebugger"))
+        and __k~="__DEBUG__" then __bad=true break end
+    end
+    if __bad then break end
+    '''),
+    (5, '''
+    local __ok=pcall(function()
+      local __p=Instance.new("Part")
+      __p.Anchored=false __p.Parent=workspace
+      task.wait(0.15)
+      local __a=workspace:GetNumAwakeParts()
+      __p.Anchored=true task.wait()
+      local __b=workspace:GetNumAwakeParts()
+      __p:Destroy()
+      if __a<=__b then error() end
+    end)
+    if not __ok then break end
+    '''),
+    (6, '''
+    local __ps=tostring(print)
+    if string.match(__ps,"^function: 0x0000") then break end
+    if string.match(__ps,"^table: ") then break end
+    if type(print)~="function" or type(warn)~="function" or type(error)~="function" then break end
+    '''),
+    (7, '''
+    if pcall(function() return game.ServerScriptService:GetChildren() end) then break end
+    '''),
+    (8, '''
+    local __ok=pcall(function()
+      local __i=debug.getinfo(function() end,"u")
+      if type(__i)~="table" or __i.nups==nil or type(__i.nups)~="number" then error() end
+    end)
+    if not __ok then break end
+    '''),
+    (9, '''
+    local __ok=pcall(function()
+      local __mt={}
+      setmetatable({},__mt) setreadonly(__mt,true)
+      if pcall(function() __mt.__index={} end) then error() end
+      if not isreadonly(__mt) then error() end
+    end)
+    if not __ok then break end
+    '''),
+    (10, '''
+    local __s=os.clock()
+    for __i=1,100000 do math.abs(__i) end
+    if os.clock()-__s>=0.15 then break end
+    '''),
+    (11, '''
+    local __ok=pcall(function()
+      if typeof(gethui)~="function" then error() end
+      local __h=gethui()
+      local __fo=Instance.new("Folder")
+      __fo.Parent=__h
+      if not __h:FindFirstChild(__fo.Name) then error() end
+      __fo:Destroy()
+    end)
+    if not __ok then break end
+    '''),
+    (12, '''
+    if not rawequal(game,game) then break end
+    if not rawequal(game:GetService("Players"),game:GetService("Players")) then break end
+    if not rawequal(game:GetService("RunService"),game:GetService("RunService")) then break end
+    local __p1,__p2=Instance.new("Part"),Instance.new("Part")
+    if rawequal(__p1,__p2) then __p1:Destroy() __p2:Destroy() break end
+    __p1:Destroy() __p2:Destroy()
+    '''),
+    (13, '''
+    if getgenv then
+      if getgenv()~=getgenv() then break end
+      if rawget(getgenv(),"print")~=print then break end
+      if rawget(getgenv(),"game")~=game then break end
+    end
+    '''),
+    (14, '''
+    if hookfunction then
+      local __orig=math.abs local __fired=false
+      local __hooked=hookfunction(__orig,function(...) __fired=true return __orig(...) end)
+      __hooked(-1)
+      hookfunction(__hooked,__orig)
+      if not __fired then break end
+    end
+    '''),
+    (15, '''
+    if islclosure and iscclosure then
+      local __n=function() end
+      if not islclosure(__n) then break end
+      if iscclosure(__n) then break end
+    end
+    '''),
+    (16, '''
+    if newcclosure and iscclosure then
+      local __n=function() end
+      local __c=newcclosure(__n)
+      if __c==__n then break end
+      if not iscclosure(__c) then break end
+    end
+    '''),
+    (17, '''
+    if select("#",unpack({1,2,3}))~=3 then break end
+    if table.unpack and select("#",table.unpack({1,2,3}))~=3 then break end
+    '''),
+    (18, '''
+    if string.char(65)~="A" then break end
+    if string.byte("A")~=65 then break end
+    if bit32.bxor(5,3)~=6 then break end
+    if bit32.bxor(bit32.bxor(5,3),3)~=5 then break end
+    if bit32.band(5,3)~=1 then break end
+    if bit32.bor(5,3)~=7 then break end
+    '''),
+    (19, '''
+    if not (math.huge>1e308) then break end
+    if not (math.pi>3.14 and math.pi<3.15) then break end
+    if os.clock()<0 then break end
+    '''),
+    (20, '''
+    local __ok=pcall(function()
+      local __co=coroutine.create(function() return 42 end)
+      local __s,__v=coroutine.resume(__co)
+      if not __s or __v~=42 then error() end
+      local __w=coroutine.wrap(function() return 43 end)
+      if __w()~=43 then error() end
+    end)
+    if not __ok then break end
+    '''),
+    (21, '''
+    local __ok=pcall(function()
+      local __a,__b=Instance.new("Part"),Instance.new("Part")
+      if __a==__b then __a:Destroy() __b:Destroy() error() end
+      __a:Destroy() __b:Destroy()
+    end)
+    if not __ok then break end
+    '''),
+    (22, '''
+    if debug.info then
+      local __ok,__r=pcall(function() return debug.info(2,"s") end)
+      if not __ok or __r==nil then break end
+    end
+    '''),
+    (23, '''
+    if loadstring then
+      local __f=loadstring("return 42")
+      if not __f or __f()~=42 then break end
+    end
+    '''),
+    (24, '''
+    local __t={} rawset(__t,"a",1)
+    if rawget(__t,"a")~=1 then break end
+    if rawlen({1,2,3})~=3 then break end
+    if rawlen(__t)~=0 then break end
+    '''),
+    (25, '''
+    local __s,__n=string.gsub("aaa","a","b")
+    if __s~="bbb" or __n~=3 then break end
+    if string.format("%d",42)~="42" then break end
+    if string.format("%.2f",3.14159)~="3.14" then break end
+    '''),
+    (26, '''
+    local __b=buffer.create(4) buffer.writeu8(__b,0,65)
+    if buffer.readu8(__b,0)~=65 then break end
+    buffer.writef32(__b,0,3.5)
+    if buffer.readf32(__b,0)~=3.5 then break end
+    '''),
+    (27, '''
+    if utf8 and utf8.char and utf8.len then
+      if utf8.len(utf8.char(65))~=1 or utf8.char(65)~="A" then break end
+    end
+    '''),
+    (28, '''
+    local __t=os.time()
+    if type(__t)~="number" or __t<=0 then break end
+    '''),
+    (29, '''
+    if string.pack and string.unpack then
+      local __p=string.pack("i4",42)
+      if #__p~=4 then break end
+      if string.unpack("i4",__p)~=42 then break end
+    end
+    '''),
+    (30, '''
+    if select("#",1,nil,3)~=3 then break end
+    if type(nil)~="nil" or type(0)~="number" or type("")~="string" then break end
+    '''),
+]
 
-def lua_byte_str(bs):
-    return '"' + "".join("\\" + str(b).zfill(3) for b in bs) + '"'
+def build_checks_chain():
+    parts=[]
+    for i,(cid,code) in enumerate(HARDENED_CHECKS):
+        kw='if' if i==0 else 'elseif'
+        parts.append(f'{kw} __cid=={cid} then\n{code}')
+    parts.append('end')
+    return '\n'.join(parts)
 
-def _decode_lua_string_literal(val):
-    if len(val) < 2 or val[0] not in ('"', "'") or val[-1] != val[0]: return None
-    body = val[1:-1]; out = []; i, n = 0, len(body)
-    esc_map = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r",
-               "t": "\t", "v": "\v", "\\": "\\", '"': '"', "'": "'"}
-    while i < n:
-        ch = body[i]
-        if ch != "\\": out.append(ch); i += 1; continue
-        i += 1
-        if i >= n: return None
-        esc = body[i]
-        if esc in esc_map: out.append(esc_map[esc]); i += 1
-        elif esc.isdigit():
-            digits = esc; i += 1
-            while i < n and len(digits) < 3 and body[i].isdigit(): digits += body[i]; i += 1
-            v = int(digits)
-            if v > 255: return None
-            out.append(chr(v))
-        else: out.append(esc); i += 1
-    return "".join(out)
+def inject_anti_env(comp):
+    rnd=random.Random(comp.seed ^ 0xA5A5)
+    inv={v:k for k,v in comp.op_id.items()}
+    units,i=[],0
+    instrs=comp.instrs
+    while i<len(instrs):
+        opid=instrs[i]; name=inv.get(opid)
+        if name is None:
+            units.append([opid]); i+=1; continue
+        nargs=ARG_COUNTS.get(name,0)
+        units.append(instrs[i:i+1+nargs]); i+=1+nargs
+    ids=[cid for cid,_ in HARDENED_CHECKS]; rnd.shuffle(ids)
+    chenv=[[comp.op_id['CHKENV'],cid] for cid in ids]
+    traps=[[comp.op_id['CHKTRAP'],rnd.randrange(1,200)] for _ in range(8)]
+    n_start=max(3,len(chenv)//3)
+    for u in reversed(chenv[:n_start]+traps[:3]): units.insert(0,u)
+    for u in chenv[n_start:]+traps[3:]:
+        pos=rnd.randrange(len(units)+1); units.insert(pos,u)
+    flat=[]
+    for u in units: flat.extend(u)
+    return flat
 
-def compress_long_strings(code):
-    """Convierte [[...]] y [=[...]=] a "..." con \\n escapes (una sola linea)."""
-    def repl(m):
-        body = m.group(2)
-        body = body.replace("\r\n", "\n").replace("\r", "\n")
-        if body.startswith("\n"): body = body[1:]
-        out = []
-        for ch in body:
-            if ch == "\\": out.append("\\\\")
-            elif ch == '"': out.append('\\"')
-            elif ch == "\n": out.append("\\n")
-            else: out.append(ch)
-        return '"' + "".join(out) + '"'
-    return re.sub(r'\[(=*)\[(.*?)\]\1\]', repl, code, flags=re.DOTALL)
+# ─── CFF ────────────────────────────────────────────────────────────────────
+def build_cff_states(instrs, op_id, rnd):
+    inv={v:k for k,v in op_id.items()}
+    ins_list=[]; i=0
+    while i<len(instrs):
+        op=instrs[i]; name=inv.get(op)
+        if name is None: i+=1; continue
+        n=ARG_COUNTS.get(name,0)
+        args=list(instrs[i+1:i+1+n])
+        ins_list.append((i,name,args))
+        i+=1+n
+    if not ins_list: return None,{}
+    ids=rnd.sample(range(1000,99000),len(ins_list))
+    offset_to_sid={off:sid for (off,_,_),sid in zip(ins_list,ids)}
+    states={}
+    for idx,(off,name,args) in enumerate(ins_list):
+        sid=ids[idx]; opnum=op_id[name]
+        fall=ids[idx+1] if idx+1<len(ins_list) else 0
+        if name=='JMP':
+            tgt=offset_to_sid.get(args[0],0)
+            states[sid]=(opnum,0,0,0,tgt)
+        elif name in ('JMPF','JMPF_SC','JMPT'):
+            tgt=offset_to_sid.get(args[0],0)
+            states[sid]=(opnum,0,0,fall,tgt)
+        elif name=='HALT':
+            states[sid]=(opnum,0,0,0,0)
+        else:
+            a=args[0] if len(args)>0 else 0
+            b=args[1] if len(args)>1 else 0
+            states[sid]=(opnum,a,b,fall,0)
+    return ids[0], states
 
-def tokenize(code):
-    t = []; i, n = 0, len(code)
+def add_trampolines_and_decoys(states, op_id, rnd):
+    nop=op_id['NOP']; out=dict(states)
+    for sid in list(states.keys()):
+        opnum,a,b,nf,nj=out[sid]
+        if nf and rnd.random()<0.35:
+            tid=rnd.randint(200000,299999)
+            while tid in out: tid=rnd.randint(200000,299999)
+            out[tid]=(nop,0,0,nf,0); out[sid]=(opnum,a,b,tid,nj)
+        opnum,a,b,nf,nj=out[sid]
+        if nj and rnd.random()<0.35:
+            tid=rnd.randint(200000,299999)
+            while tid in out: tid=rnd.randint(200000,299999)
+            out[tid]=(nop,0,0,nj,0); out[sid]=(opnum,a,b,nf,tid)
+    real=list(states.keys())
+    n_decoys=min(150,max(20,len(real)//3))
+    decoys=[]
+    for _ in range(n_decoys):
+        did=rnd.randint(300000,399999)
+        while did in out: did=rnd.randint(300000,399999)
+        decoys.append(did)
+    for did in decoys:
+        tgt=rnd.choice(decoys) if rnd.random()<0.7 else rnd.choice(real)
+        out[did]=(nop,0,0,tgt,0)
+    return out
+
+# ─── Serialization ──────────────────────────────────────────────────────────
+def const_to_lua(c):
+    if c is None: return 'nil'
+    if isinstance(c, bool): return 'true' if c else 'false'
+    if isinstance(c, (int, float)): return repr(c)
+    if isinstance(c, str):
+        esc=c.replace('\\','\\\\').replace('"','\\"').replace('\n','\\n').replace('\r','\\r')
+        return f'"{esc}"'
+    if isinstance(c, tuple) and c[0]=='__STR_DEC__':
+        _, payload, key_repr = c
+        return '{__str=true,payload="%s",key=%s}' % (payload, key_repr)
+    return 'nil'
+
+def states_to_lua(states):
+    lines=['local __states={']
+    for sid,(opnum,a,b,nf,nj) in states.items():
+        lines.append(f'  [{sid}]={{{opnum},{a},{b},{nf},{nj}}},')
+    lines.append('}')
+    return '\n'.join(lines)
+
+def consts_to_lua(comp):
+    if not comp.consts: return 'local __consts={}\n'
+    parts=[]
+    for c in comp.consts:
+        parts.append('  ' + const_to_lua(c) + ',')
+    return 'local __consts={\n' + '\n'.join(parts) + '\n}\n'
+
+# ─── Lua-aware line formatter ───────────────────────────────────────────────
+def format_lua_output(code, max_line=150):
+    out=[]; buf=[]; i=0; n=len(code); line_len=0
+    st='normal'; lstr_close=None; lcom_close=None
+
+    def flush():
+        nonlocal buf, line_len
+        if buf:
+            out.append(''.join(buf)); buf=[]; line_len=0
+
     while i < n:
         c = code[i]
-        if c == "-" and i + 1 < n and code[i + 1] == "-":
-            if i + 3 < n and code[i + 2] == "[":
-                m = re.match(r'--\[(=*)\[', code[i:])
-                if m:
-                    eq = m.group(1); close = "]" + eq + "]"
-                    j = code.find(close, i + len(m.group(0)))
-                    if j != -1: t.append(("cmt", code[i:j + len(close)])); i = j + len(close); continue
-            j = code.find("\n", i)
-            if j == -1: t.append(("cmt", code[i:])); i = n
-            else: t.append(("cmt", code[i:j])); i = j
-        elif c in ('"', "'"):
-            q = c; j = i + 1
-            while j < n:
-                if code[j] == "\\": j += 2; continue
-                if code[j] == q: break
-                j += 1
-            t.append(("str", code[i:min(j + 1, n)])); i = min(j + 1, n)
-        elif c == "[":
-            m = re.match(r'\[(=*)\[', code[i:])
+
+        if st in ('dq','sq'):
+            buf.append(c); line_len+=1
+            if c=='\\' and i+1<n:
+                buf.append(code[i+1]); line_len+=1; i+=2; continue
+            if c == ('"' if st=='dq' else "'"): st='normal'
+            i+=1; continue
+
+        if st=='lstr':
+            if code.startswith(lstr_close,i):
+                buf.append(lstr_close); line_len+=len(lstr_close)
+                i+=len(lstr_close); st='normal'; continue
+            buf.append(c); line_len+=1
+            if c=='\n': flush()
+            i+=1; continue
+
+        if st=='lcom':
+            if code.startswith(lcom_close,i):
+                buf.append(lcom_close); line_len+=len(lcom_close)
+                i+=len(lcom_close); st='normal'; continue
+            buf.append(c); line_len+=1
+            if c=='\n': flush()
+            i+=1; continue
+
+        if st=='com':
+            buf.append(c); line_len+=1
+            if c=='\n': flush(); st='normal'
+            i+=1; continue
+
+        if code.startswith('--',i):
+            m=re.match(r'--\[(=*)\[', code[i:])
             if m:
-                eq = m.group(1); close = "]" + eq + "]"
-                j = code.find(close, i + len(m.group(0)))
-                if j != -1: t.append(("str", code[i:j + len(close)])); i = j + len(close); continue
-            t.append(("sym", c)); i += 1
-        elif c.isspace(): t.append(("ws", c)); i += 1
-        elif c.isdigit():
-            j = i; dot = False
-            while j < n and (code[j].isdigit() or (code[j] == "." and not dot and j + 1 < n and code[j + 1].isdigit())):
-                if code[j] == ".": dot = True
-                j += 1
-            if j < n and code[j] in ("e", "E"):
-                j += 1
-                if j < n and code[j] in ("+", "-"): j += 1
-                while j < n and code[j].isdigit(): j += 1
-            t.append(("num", code[i:j])); i = j
-        elif c.isalnum() or c == "_":
-            j = i
-            while j < n and (code[j].isalnum() or code[j] == "_"): j += 1
-            t.append(("ident", code[i:j])); i = j
-        else: t.append(("sym", c)); i += 1
-    return t
+                eq=m.group(1); lcom_close=']'+eq+']'
+                tok=code[i:i+3+len(eq)]
+                buf.append(tok); line_len+=len(tok)
+                i+=len(tok); st='lcom'; continue
+            buf.append('--'); line_len+=2; i+=2; st='com'; continue
 
-def minify(code):
-    m = [(k, v) for k, v in tokenize(code) if k not in ("ws", "cmt")]
-    blk = {"local", "function", "return", "then", "do", "else", "elseif", "end", "until", "in"}
-    out = []
-    for idx, (kind, tok) in enumerate(m):
-        out.append(tok)
-        if idx < len(m) - 1:
-            nxt = m[idx + 1][1]
-            lw = tok[-1].isalnum() or tok[-1] == "_"
-            rw = nxt[0].isalnum() or nxt[0] == "_"
-            if (lw and rw) or (tok in blk and nxt not in (";", ",", ")", "]", "}")):
-                out.append(" ")
-    return "".join(out).strip()
+        if c=='[':
+            m=re.match(r'\[(=*)\[', code[i:])
+            if m:
+                eq=m.group(1); lstr_close=']'+eq+']'
+                tok=code[i:i+2+len(eq)]
+                buf.append(tok); line_len+=len(tok)
+                i+=len(tok); st='lstr'; continue
 
-def obf_number(n):
-    m = random.randint(0, 2)
-    if m == 0:
-        a = random.randint(10, 999); return f"({a}-{a - n})"
-    if m == 1:
-        k = random.randint(2, 9); r = n % k; q = (n - r) // k
-        return f"({q}*{k}+{r})" if r else f"({q}*{k})"
-    d = random.randint(1, 250); return f"({n + d}-{d})"
+        if c=='"': st='dq'; buf.append(c); line_len+=1; i+=1; continue
+        if c=="'": st='sq'; buf.append(c); line_len+=1; i+=1; continue
 
-def opaque_pred():
-    return f"({random.randint(1, 99)}*0==0)"
+        buf.append(c); line_len+=1
 
-def frag_str_no_xor(s):
-    raw = s.encode("utf-8")
-    if not raw: return "''"
-    chunks = []
-    for b in raw:
-        m = random.randint(0, 2)
-        if m == 0:
-            d = random.randint(1, 35); chunks.append(f"({b + d}-{d})")
-        elif m == 1:
-            k = random.randint(2, 4); r = b % k; q = b // k
-            chunks.append(f"({q}*{k}+{r})" if r else f"({q}*{k})")
-        else:
-            d1 = random.randint(1, 15); d2 = random.randint(1, 15)
-            chunks.append(f"({b + d1 + d2}-{d1}-{d2})")
-    return f"string.char({','.join(chunks)})"
+        if c=='\n':
+            flush(); i+=1; continue
 
-def generate_pool_tag():
-    return "[pool.a.d.d." + "".join(random.choice(ANCHOR_SYMBOLS) for _ in range(6)) + "]"
+        if c in ';}' and line_len>=max_line:
+            flush(); i+=1; continue
 
-# ══════════ renombrado / strings / macros ══════════
-def obfuscate_identifiers(code, protected):
-    kws = {"and", "break", "do", "else", "elseif", "end", "false", "for", "function",
-           "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true",
-           "until", "while", "pcall", "xpcall", "type", "math", "string", "table",
-           "bit32", "game", "task", "loadstring", "load", "getfenv", "getgenv",
-           "setfenv", "debug", "ipairs", "pairs", "next", "tostring", "rawget", "rawset",
-           "setmetatable", "getmetatable", "typeof", "coroutine", "buffer", "utf8",
-           "os", "Instance", "workspace", "clonefunction", "hookfunction",
-           "collectgarbage", "gethui", "UDim2", "Color3", "Vector3", "Vector2",
-           "CFrame", "Random", "Enum", "_G", "select", "error", "_ENV"}
-    kws.update(protected)
-    tokens = tokenize(code); locals_ = set(); used = set(kws)
-    for idx, (kind, val) in enumerate(tokens):
-        if kind == "ident" and val == "local":
-            j = idx + 1
-            while j < len(tokens) and tokens[j][0] == "ws": j += 1
-            if j < len(tokens) and tokens[j][0] == "ident" and tokens[j][1] == "function":
-                j += 1
-                while j < len(tokens) and tokens[j][0] == "ws": j += 1
-                if j < len(tokens) and tokens[j][0] == "ident":
-                    v = tokens[j][1]
-                    if v not in kws and len(v) > 1: locals_.add(v)
-            else:
-                while j < len(tokens):
-                    if tokens[j][0] == "ident":
-                        v = tokens[j][1]
-                        if v not in kws and len(v) > 1: locals_.add(v)
-                        j += 1
-                        while j < len(tokens) and tokens[j][0] == "ws": j += 1
-                        if j < len(tokens) and tokens[j][0] == "sym" and tokens[j][1] == ",":
-                            j += 1
-                            while j < len(tokens) and tokens[j][0] == "ws": j += 1
-                            continue
-                    break
-    mapping = {v: rname(used) for v in sorted(locals_)}
-    if not mapping: return code
-    out = []
-    for idx, (kind, val) in enumerate(tokens):
-        if kind == "ident" and val in mapping:
-            prev = ""
-            for p in range(idx - 1, -1, -1):
-                if tokens[p][0] not in ("ws", "cmt"): prev = tokens[p][1]; break
-            if prev not in (".", ":"): out.append(mapping[val]); continue
-        out.append(val)
-    return "".join(out)
+        if line_len>=max_line:
+            s=''.join(buf).rstrip()
+            matched=False
+            for kw in ('then','do','else','end'):
+                if s.endswith(kw):
+                    prev=s[-len(kw)-1:-len(kw)] if len(s)>len(kw) else ''
+                    if not (prev.isalnum() or prev=='_'):
+                        flush(); matched=True; break
+            if matched:
+                i+=1; continue
 
-def obfuscate_strings_and_numbers(code, encrypt_strings=True, obfuscate_nums=True):
-    tokens = tokenize(code); out = []
-    for idx, (kind, val) in enumerate(tokens):
-        if kind == "str" and encrypt_strings:
-            nxt = ""
-            for ni in range(idx + 1, len(tokens)):
-                if tokens[ni][0] not in ("ws", "cmt"): nxt = tokens[ni][1]; break
-            prv = ""
-            for pi in range(idx - 1, -1, -1):
-                if tokens[pi][0] not in ("ws", "cmt"): prv = tokens[pi][1]; break
-            if prv == "[" and nxt == "]" and val.startswith("[["): out.append(val); continue
-            dec = _decode_lua_string_literal(val)
-            if dec is not None and 0 < len(dec) <= 200:
-                out.append(frag_str_no_xor(dec)); continue
-            out.append(val)
-        elif kind == "num" and obfuscate_nums:
-            prv = ""
-            for pi in range(idx - 1, -1, -1):
-                if tokens[pi][0] not in ("ws", "cmt"): prv = tokens[pi][1]; break
-            if "." not in val and val.isdigit() and prv not in (".", ":"):
-                n = int(val)
-                if 0 <= n <= 5000: out.append(obf_number(n)); continue
-            out.append(val)
-        else: out.append(val)
-    return "".join(out)
+        i+=1
 
-def strip_luavm_macros(code):
-    prev = None
-    while prev != code:
-        prev = code
-        code = re.sub(r"\bLUAVM_STRING\s*\(\s*((?:\"[^\"]*\"|'[^']*'|[^()]+))\s*\)", r"\1", code)
-        code = re.sub(r"\bLUAVM_NO_VIRTUALIZE\s*\(\s*(function\b.*?\bend)\s*\)", r"\1", code, flags=re.DOTALL)
-    code = re.sub(r"^\s*local\s+\w+\s*=\s*require\s*\([^)]*macros[^)]*\)\s*;?\s*$", "", code, flags=re.MULTILINE)
-    code = re.sub(r"\b\w+\s*\.\s*install\s*\(\s*(?:_ENV|getfenv\s*\(\s*\)|environment|env)\s*\)\s*;?", "", code)
-    return code
+    flush()
+    return '\n'.join(out)
 
-def apply_moonveil_style_macros(code):
-    code = re.sub(r"\b(?:MS|MV)_OMIT\s*\([^)]*\)\s*;?", "", code)
-    code = re.sub(r"\b(?:MS|MV)_OMIT\b[^\n]*", "", code)
-    code = re.sub(r"\b(?:MS|MV)_CRASH\s*\(\s*\)", "return", code)
-    code = re.sub(r"\b(?:MS|MV)_LINE\s*\(\s*\)",
-                  lambda m: obf_number(code[:m.start()].count("\n") + 1), code)
-    code = re.sub(r"\b(?:MS|MV)_OPAQUE\s*\(\s*([^)]*)\s*\)",
-                  lambda m: f"({opaque_pred()} and ({m.group(1).strip() or 'true'}))", code)
-    code = re.sub(r"\b(?:MS|MV)_ASSUME\s*\(\s*([^)]+)\s*\)",
-                  lambda m: f"if not ({m.group(1).strip()}) then return end", code)
-    code = re.sub(r"\b(?:MS|MV)_PRECHECK\s*\(\s*\)",
-                  "if type(game)~='userdata' and type(game)~='table' then return end", code)
-    code = re.sub(r"\b(?:MS|MV)_REWRITE\s*\(\s*([^)]+)\s*\)",
-                  lambda m: f"(function()return ({m.group(1).strip()})end)()", code)
-    code = re.sub(r"\b(?:MS|MV)_ENC_FUNC\s*\(\s*(function\b.*?\bend)\s*\)",
-                  lambda m: f"(function(...)return ({m.group(1).strip()})(...)end)", code)
-    def _frag(m):
-        d = _decode_lua_string_literal(m.group(1).strip())
-        return frag_str_no_xor(d) if d is not None else "''"
-    code = re.sub(r"\b(?:MS|MV)_(?:VAULT|ENC_STR|FRAG_STR)\s*\(\s*([^)]+)\s*\)", _frag, code)
-    code = re.sub(r"\b(?:MS|MV)_(?:SELF_DESTRUCT|CHECK|ASSUME)\s*\(\s*([^)]+)\s*\)",
-                  lambda m: f"if not ({m.group(1).strip()}) then return end", code)
-    code = re.sub(r"\b(?:MS|MV)_JUNK\s*\(\s*(\d+)\s*\)",
-                  lambda m: " ".join(f"local _{rname()}={random.randint(1,9999)}" for _ in range(int(m.group(1)))), code)
-    code = re.sub(r"\b(?:MS|MV)_FAKE_BRANCH\b",
-                  lambda m: f"if {opaque_pred()} then local _x={random.randint(1,99)} _x=_x end", code)
-    code = re.sub(r"\b(?:MS|MV)_WATERMARK\b", lua_quote(rname()), code)
-    code = re.sub(r"\b(?:MS|MV)_(?:INLINE|VM|CFF|COMPRESS|OBFUSCATED|SHIELD|SPLIT)\s*\(\s*([^)]*)\s*\)",
-                  lambda m: m.group(1).strip() if m.group(1).strip() else "", code)
-    code = re.sub(r"\bATTRIBUTE\s*\([^)]*\)", "", code)
-    return code
+# ═══════════════════════════════════════════════════════════════════════════
+# Anti-tamper
+# ═══════════════════════════════════════════════════════════════════════════
+ANTI_TAMPER_CORE = r'''
+local __at_fired = false
+local __at_code, __at_text = nil, nil
+local __R = {
+    ["0x00"]="UNSPECIFIED_TAMPER",
+    ["0x01"]="TIME_INTEGRITY_DRIFT_MISMATCH",
+    ["0x02"]="HOOKFUNCTION_SANITY_HOOK_RETURN_MISMATCH",
+    ["0x03"]="HOOKFUNCTION_SANITY_RESTORE_RETURN_MISMATCH",
+    ["0x04"]="HOOKFUNCTION_SANITY_POINTER_MISMATCH",
+    ["0x05"]="HOOKFUNCTION_SANITY_REHOOK_RETURN_MISMATCH",
+    ["0x07"]="CRITICAL_FUNCTION_HOOKED_BOOT",
+    ["0x09"]="CRITICAL_FUNCTION_HOOKED_RUNTIME",
+    ["0x11"]="SERVER_TIME_OUT_OF_RANGE",
+    ["0x12"]="TIME_INTEGRITY_MISSING_EPOCH_SOURCE",
+    ["0x13"]="TIME_SOURCE_FROZEN",
+    ["0x21"]="TRAP_PROXY_TOSTRING",
+    ["0x24"]="TRAP_PROXY_LEN",
+    ["0x26"]="TRAP_TABLE_TOSTRING",
+    ["0x31"]="TRAP_TABLE_LEN",
+    ["0x33"]="CRITICAL_FUNCTION_NON_NATIVE",
+    ["0x34"]="THREAD_WAIT_ACCELERATED",
+    ["0x36"]="THREAD_SPAWN_BLOCKED",
+    ["0x38"]="THREAD_CHECK_NOT_STARTED",
+    ["0x39"]="THREAD_DELAY_NOT_FIRED",
+    ["0x40"]="THREAD_DELAY_TOO_EARLY",
+    ["0x53"]="GLOBAL_METATABLE_CHANGED",
+    ["0x54"]="REQUEST_FUNCTION_HOOKED",
+    ["0x55"]="REQUEST_IS_LUA_CLOSURE",
+    ["0x56"]="REQUEST_NOT_NATIVE_CLOSURE",
+    ["0x68"]="WRITEFILE_BLOCKED",
+    ["0x69"]="APPENDFILE_BLOCKED",
+    ["0x6A"]="SETCLIPBOARD_BLOCKED",
+    ["0x6B"]="TOCLIPBOARD_BLOCKED",
+    ["0x6C"]="WRITE_CLIPBOARD_BLOCKED",
+    ["0x6D"]="MAKEFOLDER_BLOCKED",
+    ["0x6E"]="DELFOLDER_BLOCKED",
+    ["0x6F"]="DELFILE_BLOCKED",
+    ["0x70"]="SYN_WRITE_CLIPBOARD_BLOCKED",
+    ["0x71"]="OTH_HOOK_FUNCTION_INVALID",
+    ["0x72"]="OTH_UNHOOK_FUNCTION_INVALID",
+    ["0x73"]="OTH_GET_ROOT_CALLBACK_INVALID",
+    ["0x74"]="OTH_IS_HOOK_THREAD_INVALID",
+    ["0x7A"]="CRITICAL_FUNCTION_OTH_HOOKED_BOOT",
+    ["0x7B"]="CRITICAL_FUNCTION_OTH_HOOKED_RUNTIME",
+}
+local function __at_isNative(fn)
+    if type(fn) ~= "function" then return false end
+    if iscclosure then local ok,v=pcall(iscclosure,fn) if ok then return v==true end end
+    if debug and debug.info then local ok,s=pcall(debug.info,fn,"s") if ok then return s=="[C]" end end
+    if debug and debug.getinfo then local ok,i=pcall(debug.getinfo,fn,"S") if ok and type(i)=="table" then return i.what=="C" or i.source=="=[C]" end end
+    return true
+end
+local function __at_isHooked(fn)
+    if type(fn)~="function" then return false end
+    if isfunctionhooked then local ok,v=pcall(isfunctionhooked,fn) if ok then return v==true end end
+    return false
+end
+local function __at_checkEnv()
+    if game==nil or type(game)=="table" then return "0x00" end
+    if Instance==nil or type(Instance.new)~="function" then return "0x00" end
+    local ok,players=pcall(function() return game:GetService("Players") end)
+    if not ok or players==nil or typeof(players)~=typeof(game) then return "0x00" end
+    return nil
+end
+local function __at_checkDebug()
+    if not debug or type(debug.info)~="function" or type(debug.traceback)~="function" or type(string.match)~="function" then return "0x00" end
+    local natives={debug.info,debug.traceback,pcall,string.match}
+    for i=1,#natives do local ok,s=pcall(debug.info,natives[i],"s") if not ok or s~="[C]" then return "0x33" end end
+    local ok,line=pcall(function() local function probe() return 1 end return debug.info(probe,"l") end)
+    if not ok or type(line)~="number" then return "0x00" end
+    local rawOk,rawErr=pcall(rawget)
+    if rawOk or type(rawErr)~="string" then return "0x00" end
+    if not string.match(rawErr,"^[^:]+:%d+:") then return "0x00" end
+    if not (string.match(rawErr,"missing argument") or string.match(rawErr,"bad argument")) then return "0x00" end
+    if string.match("rr6k3:231:jbkn7o","^[^:]+:(%d+):")~="231" then return "0x00" end
+    if string.match("r9riq:-37:jbkn7o",".*:%s*(%-%d+):%s")~="-37" then return "0x00" end
+    if string.match("n1os4:jbkn7o","^[^:]+:([a-z0-9]+)$")~="jbkn7o" then return "0x00" end
+    if string.match("n1os4:jbkn7o","^__no_match__$")~=nil then return "0x00" end
+    return nil
+end
+local function __at_checkHooks()
+    if type(hookfunction)~="function" or type(restorefunction)~="function" then return nil end
+    local function original(v) return v+1 end
+    local function replacement(v) return v+2 end
+    local before=original
+    local okHook,hookRet=pcall(hookfunction,original,replacement)
+    if not okHook then return "0x02" end
+    if hookRet~=nil and type(hookRet)~="function" then return "0x02" end
+    local okRestore,restoreRet=pcall(restorefunction,original)
+    if not okRestore then return "0x03" end
+    if restoreRet~=nil and type(restoreRet)~="function" then return "0x03" end
+    if before~=original then return "0x04" end
+    local okRehook,rehookRet=pcall(hookfunction,original,replacement)
+    if not okRehook or (rehookRet~=nil and type(rehookRet)~="function") then pcall(restorefunction,original) return "0x05" end
+    pcall(restorefunction,original)
+    return nil
+end
+local function __at_checkCritical(runtime)
+    local funcs={pcall,rawget,rawset,type,tostring,tonumber,setmetatable,getmetatable,
+        string.byte,string.sub,string.match,string.char,table.concat,table.insert,math.floor,math.abs}
+    for i=1,#funcs do
+        local fn=funcs[i]
+        if type(fn)=="function" then
+            if __at_isHooked(fn) then return runtime and "0x09" or "0x07" end
+            if not __at_isNative(fn) then return "0x33" end
+        end
+    end
+    return nil
+end
+local __at_env=(getgenv and getgenv()) or _G
+local __at_baseMeta=getmetatable and getmetatable(__at_env) or nil
+local function __at_checkMeta()
+    if getmetatable and getmetatable(((getgenv and getgenv()) or _G))~=__at_baseMeta then return "0x53" end
+    return nil
+end
+local __at_request=__at_env.request or __at_env.http_request or (__at_env.syn and __at_env.syn.request)
+local function __at_checkRequest()
+    if type(__at_request)~="function" then return nil end
+    if __at_isHooked(__at_request) then return "0x54" end
+    if islclosure then local ok,v=pcall(islclosure,__at_request) if ok and v then return "0x55" end end
+    if not __at_isNative(__at_request) then return "0x56" end
+    return nil
+end
+local function __at_checkThreads()
+    if type(task)~="table" then return nil end
+    if type(task.wait)~="function" then return "0x38" end
+    if type(task.spawn)~="function" then return "0x36" end
+    if type(task.delay)~="function" then return "0x39" end
+    local t1=os.clock() task.wait(0.1) local dt=os.clock()-t1
+    if dt<0.05 then return "0x34" end
+    if dt>1.0 then return "0x40" end
+    local fired=false task.delay(0.05,function() fired=true end) task.wait(0.15)
+    if not fired then return "0x39" end
+    return nil
+end
+local function __at_canCall(fn,...)
+    if type(fn)~="function" then return true end
+    return pcall(fn,...)
+end
+local function __at_checkIo()
+    if __at_env.writefile and not __at_canCall(__at_env.writefile,"syscure_probe_key","syscure_probe_message") then return "0x68" end
+    if __at_env.appendfile and not __at_canCall(__at_env.appendfile,"syscure_probe_key","") then return "0x69" end
+    if __at_env.setclipboard and not __at_canCall(__at_env.setclipboard,"syscure_probe_message") then return "0x6A" end
+    if __at_env.toclipboard and not __at_canCall(__at_env.toclipboard,"syscure_probe_message") then return "0x6B" end
+    if __at_env.write_clipboard and not __at_canCall(__at_env.write_clipboard,"syscure_probe_message") then return "0x6C" end
+    if __at_env.makefolder and not __at_canCall(__at_env.makefolder,"syscure/cache") then return "0x6D" end
+    if __at_env.delfolder and not __at_canCall(__at_env.delfolder,"syscure/cache") then return "0x6E" end
+    if __at_env.delfile and not __at_canCall(__at_env.delfile,"syscure_probe_key") then return "0x6F" end
+    if __at_env.syn and __at_env.syn.write_clipboard and not __at_canCall(__at_env.syn.write_clipboard,"syscure_probe_message") then return "0x70" end
+    return nil
+end
+local function __at_checkOth(runtime)
+    local oth=__at_env.oth
+    if type(oth)~="table" then return nil end
+    if oth.hook~=nil and type(oth.hook)~="function" then return "0x71" end
+    local unhook=oth.unhook or oth.un_hook
+    if unhook~=nil and type(unhook)~="function" then return "0x72" end
+    if oth.get_root_callback~=nil and type(oth.get_root_callback)~="function" then return "0x73" end
+    if oth.is_hook_thread~=nil and type(oth.is_hook_thread)~="function" then return "0x74" end
+    if type(oth.hook)=="function" and __at_isHooked(oth.hook) then return runtime and "0x7B" or "0x7A" end
+    return nil
+end
+local __at_epoch=os.time()
+local function __at_checkTime()
+    if type(__at_epoch)~="number" or __at_epoch<=0 then return "0x12" end
+    local s=os.time()
+    if type(s)~="number" then return "0x12" end
+    if s<1700000000 then return "0x11" end
+    if s>2200000000 then return "0x11" end
+    if math.abs(s-__at_epoch)>86400 then return "0x01" end
+    return nil
+end
+local function __at_checkGameTime()
+    local da=workspace.DistributedGameTime task.wait(0.15)
+    local db=workspace.DistributedGameTime
+    if type(da)~="number" or type(db)~="number" or db<=da then return "0x13" end
+    return nil
+end
+local function __at_checkHeartbeat()
+    local ok,rs=pcall(function() return game:GetService("RunService") end)
+    if not ok or not rs then return nil end
+    local hits=0
+    local conn=rs.Heartbeat:Connect(function() hits=hits+1 end)
+    task.wait(0.2) conn:Disconnect()
+    if hits<=0 then return "0x13" end
+    return nil
+end
+local function __at_checkTrapProxy()
+    local fired=false
+    local proxy=setmetatable({},{__tostring=function() fired=true return "trap" end,__len=function() fired=true return 0 end})
+    pcall(function() return tostring(proxy) end)
+    if not fired then return "0x21" end
+    fired=false pcall(function() return #proxy end)
+    if not fired then return "0x24" end
+    return nil
+end
+local function __at_checkTrapTable()
+    local t={1,2,3,4,5}
+    if #t~=5 then return "0x31" end
+    local ts=tostring(t)
+    if type(ts)~="string" or ts:sub(1,6)~="table:" then return "0x26" end
+    return nil
+end
+local function __at_checkDataStore()
+    local ok,obj=pcall(Instance.new,"DataStoreIncrementOptions")
+    if not ok or not obj then return nil end
+    local result=pcall(function()
+        local data={hi=true,num=42,str="test"}
+        obj:SetMetadata(data)
+        local got=obj:GetMetadata()
+        if not got or got.hi~=data.hi or got.num~=data.num or got.str~=data.str then error("ds") end
+        obj:Destroy()
+    end)
+    if not result then return "0x00" end
+    return nil
+end
+local function __at_checkTween()
+    local ok,ts=pcall(function() return game:GetService("TweenService") end)
+    if not ok or not ts then return nil end
+    local result=pcall(function()
+        local frame=Instance.new("Frame") frame.Position=UDim2.new(0,0,0,0)
+        local info=TweenInfo.new(0.05) local goal={Position=UDim2.fromScale(1,1)}
+        local t0=os.clock() local tw=ts:Create(frame,info,goal) tw:Play() tw.Completed:Wait()
+        if os.clock()-t0<0.03 then error("fast") end
+        frame:Destroy()
+    end)
+    if not result then return "0x00" end
+    return nil
+end
+local function __at_fixHooks()
+    if not pcall or not rawget or not getgenv then return end
+    local ok,env=pcall(getgenv)
+    if not ok or type(env)~="table" then return end
+    local restore=rawget(env,"restorefunction")
+    if type(restore)~="function" then return end
+    local funcs={string and string.byte,setmetatable,pcall,rawget,rawset,pairs,type,getfenv,setfenv}
+    for i=1,#funcs do local fn=funcs[i] if fn then pcall(restore,fn) end end
+end
+local function __at_run()
+    local checks={__at_checkEnv,__at_checkDebug,__at_checkHooks,
+        function() return __at_checkCritical(false) end,
+        __at_checkMeta,__at_checkRequest,__at_checkThreads,
+        __at_checkIo,function() return __at_checkOth(false) end,
+        __at_checkTime,__at_checkGameTime,__at_checkHeartbeat,
+        __at_checkTrapProxy,__at_checkTrapTable,__at_checkDataStore,__at_checkTween}
+    for i=1,#checks do
+        local ok,code=pcall(checks[i])
+        if not ok then return "0x00","CHECK_EXCEPTION" end
+        if code then return code,__R[code] or "TAMPER" end
+    end
+    return nil,nil
+end
+pcall(__at_fixHooks)
+__at_code,__at_text=__at_run()
+'''
 
-# ══════════ bootstrap ══════════
-def build_bootstrap_helpers(v_t, v_ch, v_by, v_rp, v_tc, v_ti, v_rt, v_dt):
-    return (
-        f"local {v_t}=type "
-        f"local {v_ch}=({v_t}(string)=='table'and {v_t}(string.char)=='function')and string.char or function()return''end "
-        f"local {v_by}=({v_t}(string)=='table'and {v_t}(string.byte)=='function')and string.byte or function()return 0 end "
-        f"local {v_rp}=({v_t}(string)=='table'and {v_t}(string.rep)=='function')and string.rep or function(s,n)local o=''for _=1,n do o=o..tostring(s or '')end return o end "
-        f"local {v_tc}=({v_t}(table)=='table'and {v_t}(table.concat)=='function')and table.concat or function(t)local o=''if {v_t}(t)=='table'then for _,v in ipairs(t)do o=o..tostring(v or '')end end return o end "
-        f"local {v_ti}=({v_t}(table)=='table'and {v_t}(table.insert)=='function')and table.insert or function(t,v)if {v_t}(t)=='table' then t[#t+1]=v end end "
-        f"local {v_rt}=nil "
-        f"if {v_t}(getgenv)=='function' then local _ok,_gv=pcall(getgenv) if _ok and {v_t}(_gv)=='table' then {v_rt}=_gv end end "
-        f"if {v_t}({v_rt})~='table' then {v_rt}=_G end "
-        f"local {v_dt}={{}} "
-    )
+ANTI_TAMPER_HARD = ANTI_TAMPER_CORE + r'''
+if __at_code then
+    if __at_fired then return end
+    __at_fired=true
+    pcall(function()
+        local e=(getgenv and getgenv()) or _G
+        if type(e)=="table" then
+            e.__sc_crashed=true
+            e.hookfunction=nil
+            e.getrawmetatable=nil
+            e.getnamecallmethod=nil
+        end
+    end)
+    local __troll=[==[
+  ⠛⠛⣿⣿⣿⣿⣿⡷⢶⣦⣶⣶⣤⣤⣤⣀
+  ⠀⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⡀
+  ⠀⠀⠀⠉⠉⠉⠙⠻⣿⣿⠿⠿⠛⠛⠛⠻⣿⣿⣇
+  ⠀⠀⢤⣀⣀⣀⠀⠀⢸⣷⡄⠀ ⣀⣤⣴⣿⣿⣿⣆
+  ⠀⠀⠀⠀⠹⠏⠀⠀⠀⣿⣧⠀⠹⣿⣿⣿⣿⡿⣿
+  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠛⠿⠇⢀⣼⣿⣿⠛⢯⡿⡟
+  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠦⠴⢿⢿⣿⡿⠷⠀⣿
+  ⠀⠀⠀⠀⠀⠀⠀⠙⣷⣶⣶⣤⣤⣤⣤⣤⣶⣦⠃
+  ⠀⠀⠀⠀⠀⠀⠀⢐⣿⣾⣿⣿⣿⣿⣿⣿⣿⣿
+  ⠀⠀⠀⠀⠀⠀⠀⠈⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇
+  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠙⠻⢿⣿⣿⣿⣿⠟
+  Anti-Tamper — get a better environmental logger.
+  ]==]
+    task.spawn(function()
+        task.wait(0.05)
+        if type(print)=="function" then pcall(print,__troll) end
+        error("[SC-AT] "..tostring(__at_text).." ("..tostring(__at_code)..")",0)
+    end)
+    while true do if coroutine and coroutine.yield then coroutine.yield() end end
+end
+'''
 
-# ══════════ gates ══════════
-def build_executor_gate():
-    f_s, f_t = rname(), rname(); pk = "_" + rname(); pv = random.randint(10000, 99999)
-    checks = [
-        "(function() local f=(type(identifyexecutor)=='function' and identifyexecutor) or (type(getexecutorname)=='function' and getexecutorname) if not f then return false end local ok,n=pcall(f) return ok and type(n)=='string' and #n>0 and #n<100 end)()",
-        "(function() return type(game)=='userdata' end)()",
-        "(function() return type(game)=='userdata' and game.PlaceId>0 end)()",
-        "(function() return type(typeof)=='function' and typeof(game)=='Instance' end)()",
-        "(function() local ok,p=pcall(function() return game:GetService('Players') end) if not ok or not p then return false end local ok2,lp=pcall(function() return p.LocalPlayer end) return ok2 and lp~=nil end)()",
-        "(function() local ok,rs=pcall(function() return game:GetService('RunService') end) if not ok or not rs then return false end local ok2,c=pcall(function() return rs:IsClient() end) return ok2 and c==true end)()",
-        "(function() return type(task)=='table' and type(task.spawn)=='function' and type(task.wait)=='function' and type(task.delay)=='function' end)()",
-        "(function() if type(debug)~='table' or type(debug.getinfo)~='function' then return false end local ok,i=pcall(debug.getinfo,1,'S') return ok and type(i)=='table' and type(i.source)=='string' and #i.source>0 end)()",
-        "(function() if type(coroutine)~='table' or type(coroutine.running)~='function' then return false end local ok,co=pcall(coroutine.running) return ok and type(co)=='thread' end)()",
-        "(function() return type(getgc)=='function' or type(getreg)=='function' or type(gethui)=='function' or type(getsenv)=='function' or type(getscriptclosure)=='function' end)()",
-        "(function() if type(string)~='table' or type(string.dump)~='function' then return false end local ok,d=pcall(string.dump,function() return 42 end) return ok and type(d)=='string' and #d>=10 end)()",
-        f"(function() if type(getgenv)~='function' then return false end local ok,e=pcall(getgenv) if not ok or type(e)~='table' then return false end e[{lua_quote(pk)}]={pv} local ok2,e2=pcall(getgenv) if not ok2 or type(e2)~='table' then e[{lua_quote(pk)}]=nil return false end local r=e2[{lua_quote(pk)}]=={pv} e[{lua_quote(pk)}]=nil return r end)()",
-    ]
-    random.shuffle(checks)
-    body = f"local {f_s},{f_t}=0,0 local _c=function(f) {f_t}={f_t}+1 local ok,r=pcall(f) if ok and r then {f_s}={f_s}+1 end end "
-    for c in checks: body += f"_c({c}) "
-    return body + f"if {f_s}<9 then return end "
+ANTI_TAMPER_SOFT = ANTI_TAMPER_CORE + r'''
+if __at_code then return end
+'''
 
-def build_25ms_anti_tamper():
-    """Integra el anti-tamper 25ms EXACTO, comprimido a una sola linea."""
-    compressed = compress_long_strings(ANTI_TAMPER_25MS)
-    minified = minify(compressed)
-    v_mod = rname()
-    v_ok = rname()
-    return (
-        f"local {v_mod}=(function() {minified} end)() "
-        f"local {v_ok}={v_mod}.Run() "
-        f"if not {v_ok} then return end "
-    )
+# ═══════════════════════════════════════════════════════════════════════════
+# New anti-env logger (silent via pcall + return)
+# ═══════════════════════════════════════════════════════════════════════════
+ANTI_ENV_PREAMBLE = r'''
+if not pcall(function()
+local _rg,_rs,_rq,_t,_ty,_pc,_er,_as,_sm,_gm,_ts,_dg,_dt,_sc,_sf,_sr,_sfind,_ssub,_ma,_mf,_ms,_mh,_oc,_tu,_tc,_ti,_tr=rawget,rawset,rawequal,type,typeof,pcall,error,assert,setmetatable,getmetatable,tostring,debug.getinfo,debug.traceback,string.char,string.format,string.rep,string.find,string.sub,math.abs,math.floor,math.sqrt,math.huge,os.clock,table.unpack,table.concat,table.insert,table.remove
+local core={_dg,_pc,_t,_ty,_er,_as,_rg,_rs,_rq,_sm,_gm,_ts,_tu,_tc,_ti,_tr,_sc,_sf,_sr,_sfind,_ssub,_ma,_mf,_ms,_oc}
+for i=1,#core do local ok,info=_pc(_dg,core[i],"S")if not ok or not info or info.what~="C"then _er()end end
+if _ty(nil)~="nil"or _ty(true)~="boolean"or _ty(1)~="number"or _ty("s")~="string"or _ty({})~="table"or _ty(print)~="function"then _er()end
+if 0.1+0.2~=0.30000000000000004 or 1/3~=0.3333333333333333 or _mh~=1/0 then _er()end
+if _ms(4)~=2 or _mf(1.9)~=1 or _ma(-5)~=5 then _er()end
+if _sf("%d",42)~="42"or _sr("a",3)~="aaa"or _ssub("hello",2,4)~="ell"or _sfind("hello","ll")~=3 or _sc(65)~="A"then _er()end
+local tt={1,2,3}_ti(tt,4)if tt[4]~=4 or #tt~=4 then _er()end _tr(tt)if #tt~=3 then _er()end
+local c1,c2=_oc(),_oc()if c2<c1 then _er()end
+local pok,pr1,pr2=_pc(function()return 1,2 end)if not pok or pr1~=1 or pr2~=2 then _er()end
+local eok,emsg=_pc(_er,"x")if eok or _t(emsg)~="string"then _er()end
+if _pc(_sc,nil)then _er()end
+local E={Vector3=Vector3,typeof=_ty,type=_t,debug=debug,table=table}
+local function R(P)
+local s,n,p={},0,1
+local function push(v)n=n+1;_rs(s,n,v)end
+local function pop()local v=_rg(s,n);_rs(s,n,nil);n=n-1;return v end
+while true do
+local o=_rg(P,p);if not o then return false end;p=p+1
+if o==0 then return true
+elseif o==1 then push(_rg(P,p));p=p+1
+elseif o==2 then push(_rg(E,_rg(P,p)));p=p+1
+elseif o==3 then local f=pop();if _t(f)~="function"then return false end;push(f())
+elseif o==4 then local b,a=pop(),pop();push(a==b)
+elseif o==5 then local b,a=pop(),pop();push(a~=b)
+elseif o==6 then local b,a=pop(),pop();push(_rq(a,b))
+elseif o==7 then push(_ty(pop())==_rg(P,p));p=p+1
+elseif o==8 then local k=pop();local v=pop()if v==nil or k==nil then return false end local ok,val=_pc(_rg,v,k)if not ok then return false end push(val)
+elseif o==9 then if not pop()then return false end
+elseif o==11 then local c=_rg(P,p);p=p+1;local A={}for i=1,c do A[c-i+1]=pop()end local f=pop();if _t(f)~="function"then return false end local ok,val=_pc(f,_tu(A))if not ok then return false end push(val)
+elseif o==12 then local x=_rg(s,n);_rs(s,n,_rg(s,n-1));_rs(s,n-1,x)
+elseif o==13 then _rs(s,n,not _rg(s,n))
+end
+end
+end
+if not R({2,"Vector3",7,"table",9,2,"Vector3",1,"new",8,2,"type",12,11,1,1,"function",4,9,2,"debug",1,"getinfo",8,2,"Vector3",1,"new",8,1,"S",11,2,1,"what",8,1,"C",4,9,2,"Vector3",1,"zero",8,1,"X",8,1,0,4,9,2,"Vector3",1,"zero",8,1,"Y",8,1,0,4,9,2,"Vector3",1,"zero",8,1,"Z",8,1,0,4,9,2,"Vector3",1,"one",8,1,"X",8,1,1,4,9,2,"Vector3",1,"zero",8,2,"Vector3",1,"one",8,6,13,9,2,"Vector3",1,"new",8,3,7,"Vector3",9,0})then _er()end
+local function S(t)local s=""for i=1,#t do s=s.._sc(t[i])end return s end
+local function H(t)local k=S(t)return _rg(_G,k)~=nil end
+local loggers={{83,112,121},{74,101,114,114,121},{107,111,108,101,110,118,108,111,103,103,101,114},{95,95,108,111,103,103,101,114},{95,95,104,111,111,107},{76,85,78,82},{108,117,110,114},{95,95,76,85,78,82},{76,85,78,82,95,86,77},{95,95,110,97,109,101,99,97,108,108},{95,95,105,110,100,101,120},{95,95,110,101,119,105,110,100,101,120}}
+for i=1,#loggers do if H(loggers[i])then _er()end end
+local lang={{112,121},{112,121,116,104,111,110},{112,121,116,104,111,110,51},{110,117,109,112,121},{80,73,76},{110,111,100,101},{100,101,110,111},{98,117,110},{110,112,109},{95,95,114,101,113,117,105,114,101},{112,114,111,99,101,115,115},{109,111,100,117,108,101},{101,120,112,111,114,116,115},{66,117,102,102,101,114},{95,95,100,105,114,110,97,109,101},{103,108,111,98,97,108,84,104,105,115},{103,108,111,98,97,108},{106,97,118,97},{74,97,118,97},{106,118,109},{114,117,115,116},{99,97,114,103,111},{119,97,115,109},{87,101,98,65,115,115,101,109,98,108,121},{102,102,105},{99,100,101,102},{119,105,110,100,111,119},{100,111,99,117,109,101,110,116},{102,101,116,99,104},{110,97,118,105,103,97,116,111,114}}
+for i=1,#lang do if H(lang[i])then _er()end end
+local tb=_dt("",1)if _t(tb)~="string"then _er()end
+if tb:find(S({116,97,114,103,101,116,58}),1,true)or tb:find(S({58,53,48,58}),1,true)or tb:find(S({76,85,78,82,95}),1,true)then _er()end
+local src=_dg(1,"S").source if _t(src)~="string"or src:find(S({116,97,114,103,101,116}),1,true)then _er()end
+if _pc(function()local s=game:GetService("EncodingService")local b=buffer.fromstring("a")return buffer.tostring(s:DecompressBuffer(s:CompressBuffer(b,Enum.CompressionAlgorithm.Zstd,1),Enum.CompressionAlgorithm.Zstd))=="a"end)then _er()end
+if _pc(function()game.ServerScriptService:GetChildren()end)then _er()end
+local rA,rB=_pc(function()return Ray.new(Vector3.new(0,0,0),Vector3.new(1e-8,0,0)):ClosestPoint(Vector3.new(5,2,0))end)if not rA or _ty(rB)~="Vector3"or rB.X~=0 or rB.Y~=0 or rB.Z~=0 then _er()end
+local rC,rD=_pc(function()return Ray.new(Vector3.new(0,0,0),Vector3.new(0.001,0,0)):Distance(Vector3.new(1,1,0))end)local rE,rF=_pc(function()return Ray.new(Vector3.new(0,0,0),Vector3.new(1,0,0)):Distance(Vector3.new(1,2,3))end)if not rC or not rE or rD~=1.4142135623730951 or rF~=3.605551275463989 then _er()end
+local pn=Instance.new("Part")pn.Parent=workspace local nOk,n1,n2=_pc(pn.CanSetNetworkOwnership,pn)pn:Destroy()if not nOk or n1~=false or n2~=S({78,101,116,119,111,114,107,32,79,119,110,101,114,115,104,105,112,32,65,80,73,32,99,97,110,32,111,110,108,121,32,98,101,32,99,97,108,108,101,100,32,102,114,111,109,32,116,104,101,32,83,101,114,118,101,114,46})then _er()end
+do local pa,pb=Instance.new("Part"),Instance.new("Part")
+pa.Anchored=false pa.Size=Vector3.new(2,2,2)pa.Parent=workspace
+pb.Anchored=false pb.Size=Vector3.new(4,4,4)pb.Parent=workspace
+task.wait(0.1)
+local ma,mb=pa.AssemblyMass,pb.AssemblyMass
+pa:Destroy()pb:Destroy()
+if _t(ma)~="number"or _t(mb)~="number"or ma<=0 or mb<=ma then _er()end
+local rt=mb/ma
+if rt<3 or rt>9 then _er()end
+end
+do local qm=Instance.new("Model")
+local qa=Instance.new("Part",qm)local qb=Instance.new("Part",qm)
+qa.Name="QA"
+local qok=_pc(function()
+if #qm:QueryDescendants("Part")~=2 then _er()end
+if #qm:QueryDescendants("#QA")~=1 then _er()end
+if #qm:QueryDescendants(":not(#QA)")~=1 then _er()end
+if qm:QueryDescendants(":not(#QA)")[1]~=qb then _er()end
+end)
+qm:Destroy()
+if not qok then _er()end
+end
+do local tr=Instance.new("TerrainRegion")
+local tok=_pc(function()
+if _ty(tr)~="Instance"then _er()end
+if tr.ClassName~="TerrainRegion"then _er()end
+if not tr:IsA("TerrainRegion")then _er()end
+end)
+tr:Destroy()
+if not tok then _er()end
+end
+do local ts=game:GetService("TweenService")
+local nv=Instance.new("NumberValue")nv.Value=0 nv.Parent=workspace
+local tw=ts:Create(nv,TweenInfo.new(1,Enum.EasingStyle.Linear,Enum.EasingDirection.In),{Value=1})
+tw:Play()
+task.wait(0.5)
+local mid=nv.Value
+nv:Destroy()
+if _t(mid)~="number"or mid<=0.3 or mid>=0.7 then _er()end
+end
+do local lp3=game:GetService("Players").LocalPlayer
+if lp3 then
+local sg=Instance.new("ScreenGui")sg.ResetOnSpawn=false sg.Parent=lp3.PlayerGui
+local fr=Instance.new("Frame")fr.Size=UDim2.new(1,0,1,0)fr.Parent=sg
+task.wait(0.1)
+local ab=fr.AbsoluteSize
+sg:Destroy()
+if _t(ab.X)~="number"or ab.X<=100 or ab.Y<=100 then _er()end
+end
+end
+do local cam=workspace.CurrentCamera
+if cam then
+if _ty(cam.CFrame)~="CFrame"or _ty(cam.Focus)~="CFrame"then _er()end
+local vp=cam.ViewportSize
+if _t(vp.X)~="number"or vp.X<=0 or vp.Y<=0 then _er()end
+if cam.FieldOfView<=0 or cam.FieldOfView>120 then _er()end
+if cam.CameraSubject==nil or not cam.CameraSubject:IsDescendantOf(game)then _er()end
+local lp4=game:GetService("Players").LocalPlayer
+local rp=RaycastParams.new()rp.FilterType=Enum.RaycastFilterType.Exclude
+if lp4 and lp4.Character then rp.FilterDescendantsInstances={lp4.Character}end
+local rr=workspace:Raycast(cam.CFrame.Position,Vector3.new(0,-1000,0),rp)
+if rr then
+if _ty(rr.Position)~="Vector3"or _ty(rr.Normal)~="Vector3"or _ty(rr.Material)~="EnumItem"then _er()end
+if rr.Distance<=0 or rr.Normal.Y<=0 then _er()end
+if rr.Instance==nil or not rr.Instance:IsDescendantOf(workspace)then _er()end
+end
+end
+end
+if _ts(print):match("^function: 0x0000")or _ts(warn):match("^function: 0x0000")or _ts(_er):match("^function: 0x0000")then _er()end
+local ui=_dg(function()end,"u")if _t(ui)~="table"or ui.nups==nil or ui.nparams==nil then _er()end
+local mt={}_sm({},mt)setreadonly(mt,true)if _pc(function()mt.__index={}end)then _er()end
+if not _rq(game,game)or not _rq(game:GetService("Players"),game:GetService("Players"))or not _rq(game:GetService("RunService"),game:GetService("RunService"))or not _rq(game:GetService("Workspace"),workspace)then _er()end
+local a1,a2=Instance.new("Part"),Instance.new("Part")local same=_rq(a1,a2)local selfs=_rq(a1,a1)a1:Destroy()a2:Destroy()if same or not selfs then _er()end
+if _t(getfpscap)=="function"and _t(setfpscap)=="function"then local o=getfpscap()if not _pc(setfpscap,0)then _er()end if getfpscap()~=10000 then _pc(setfpscap,o);_er()end _pc(setfpscap,o)end
+if _t(hookfunction)=="function"and _t(restorefunction)=="function"then local f1,f2=function()return 1 end,function()return 2 end local old=hookfunction(f1,f2)if _t(old)~="function"or f1()~=2 or old()~=1 then _er()end restorefunction(f1)local ro,re=_pc(restorefunction,f1)if ro or _ts(re)~="function is not hooked"then _er()end end
+if _t(gethui)=="function"then local h=gethui()local fo=Instance.new("Folder")fo.Parent=h local ok=h:FindFirstChild(fo.Name)fo:Destroy()if not ok then _er()end end
+if getgenv then if getgenv()~=getgenv()or _rg(getgenv(),"print")~=print then _er()end if _t(getgenv().print)~="function"then _er()end end
+local t1=_oc()task.wait(0.05)local d1=_oc()-t1 if d1<0.04 or d1>0.2 then _er()end
+local t2=_oc()for i=1,50000 do _ma(i)end if _oc()-t2>0.03 then _er()end
+if not _pc(_sc,nil)then _er()end
+local LL
+local lok=_pc(function()LL=loadstring end)if not lok or _t(LL)~="function"then LL=nil end
+if not LL then lok=_pc(function()LL=load end)if not lok or _t(LL)~="function"then LL=nil end end
+if LL then
+local q="local "for i=1,250 do q=q..(i>1 and","or"").."v"..i end
+local lf,le=_pc(LL,q.."=1")
+if lf~=nil then _er()end
+if _t(le)~="string"or not le:find("200")then _er()end
+end
+local so1,so2=_pc(function()local function r(n)return n+r(n-1)end return r(1)end)
+if so1 then _er()end
+if _t(so2)~="string"or not so2:lower():find("stack")then _er()end
+if _t(writefile)=="function"then local fn="."..math.random(1000,9999)..".t"writefile(fn,"x")if readfile(fn)~="x"or not isfile(fn)then delfile(fn);_er()end delfile(fn)if isfile(fn)or _pc(readfile,fn)then _er()end end
+end)then return end
+'''
 
-def build_anti_env_logger():
-    f_ok = rname()
-    return f"""do local {f_ok}=true
-local function _clean(fn) if type(fn)~="function" then return false end local ok,s=pcall(tostring,fn) if not ok or type(s)~="string" then return false end return s:match("^function: 0x")~=nil or s:match("^function: builtin")~=nil or s:match("^function: <")~=nil end
-if type(print)=="function" and not _clean(print) then {f_ok}=false end
-if type(warn)=="function" and not _clean(warn) then {f_ok}=false end
-if type(pcall)=="function" and not _clean(pcall) then {f_ok}=false end
-if type(getgenv)=="function" and type(getmetatable)=="function" then local ok,e=pcall(getgenv) if ok and type(e)=="table" then local ok2,mt=pcall(getmetatable,e) if ok2 and type(mt)=="table" and (mt.__index~=nil or mt.__newindex~=nil) then {f_ok}=false end end end
-if type(debug)=="table" and type(debug.gethook)=="function" then local ok,hk=pcall(debug.gethook) if ok and hk~=nil then {f_ok}=false end end
-if type(debug)=="table" and type(debug.getupvalue)=="function" and type(loadstring)=="function" then local ok,n=pcall(debug.getupvalue,loadstring,1) if ok and type(n)=="string" and #n>0 then {f_ok}=false end end
-if not {f_ok} then return end end"""
+# ─── Watermark ──────────────────────────────────────────────────────────────
+WATERMARK = '''--[[
+  Protected by Moonslot
+  Unauthorized reproduction or distribution is prohibited.
+]]
+'''
 
-def build_anti_dump():
-    f_ok, f_d = rname(), rname()
-    return f"""do local {f_ok}=true
-if type(string)=="table" and type(string.dump)=="function" then local {f_d}=function() return 1 end local ok,r=pcall(string.dump,{f_d}) if not ok or type(r)~="string" or #r<10 then {f_ok}=false end end
-if not {f_ok} then return end end"""
+# ─── VM template ────────────────────────────────────────────────────────────
+CFF_VM_TEMPLATE = r'''
+__ANTI_TAMPER__
+__ANTI_ENV__
 
-def build_watermark():
-    t, v = rname(), rname()
-    return f'local {t}="{rname()}{random.randint(100000, 999999)}" local {v}={t}:len()+{t}:byte(1) '
+__STATES__
+__CONSTS__
+local __env={} local __stack={} local __sp=0
+local __sinit=__INIT__
 
-def build_anti_tamper_core(pool_list_lua):
-    ff, fp, fr = rname(), rname(), rname()
-    fs, fc, fh = rname(), rname(), rname()
-    ck1, ck2, ck3 = [rname() for _ in range(3)]
-    s_hook = frag_str_no_xor("^function: 0x0000")
-    s_cat = frag_str_no_xor("cat")
-    s_junk = frag_str_no_xor("x9z_corrupt")
-    return f"""local {ff}=false local {fp}={pool_list_lua} local {fr}=nil
-if type(getgenv)=='function' then local _ok,_gv=pcall(getgenv) if _ok and type(_gv)=='table' then {fr}=_gv end end
-if type({fr})~='table' then {fr}=_G end
-local function {fs}(fn,...) if type(fn)~='function' then return false,nil end if type(pcall)=='function' then return pcall(fn,...) end return true,fn(...) end
-local function {fc}() {ff}=true if type({fp})=='table' then for k in pairs({fp}) do {fp}[k]={s_junk} end for _,key in ipairs({fp}) do if type(key)=='string' then if type({fr})=='table' then {fr}[key]=nil end if type(_G)=='table' then _G[key]=nil end end end end end
-local function {fh}(key) if type({fr})=='table' and {fr}[key]==true then return true end if type(_G)=='table' and _G[key]==true then return true end return false end
-local function {ck1}() if {ff} then return end if type({fp})~='table' or #{fp}<8 then {fc}() return end for _,k in ipairs({fp}) do if not {fh}(k) then {fc}() return end end end
-local function {ck2}() if {ff} then return end if type(type)~='function' or type(pcall)~='function' or type(tostring)~='function' then {fc}() return end if type(string)~='table' or type(string.char)~='function' then {fc}() return end if type(math)~='table' or type(math.floor)~='function' then {fc}() return end if math.floor(1.5)~=1 or string.len({s_cat})~=3 then {fc}() end end
-local function {ck3}() if {ff} then return end for _,fn in ipairs({{print,warn,error,loadstring,load}}) do if type(fn)=='function' and type(tostring)=='function' then local o,s={fs}(tostring,fn) if o and type(s)=='string' and s:match({s_hook}) then {fc}() return end end end if type(debug)=='table' and type(debug.gethook)=='function' then local ok,hk={fs}(debug.gethook) if ok and hk~=nil then {fc}() return end end end
-{ck1}() {ck2}() {ck3}()
-if {ff} then return end"""
+if __states[0]~=nil then return end
+if #__consts<0 then return end
 
-# ══════════ VM payload NO-XOR ══════════
-def build_payload_layer(payload, v_ch, v_by):
-    raw = payload.encode("utf-8")
-    if not raw: raw = b"-- empty\n"
-    num_decoys = 4 if len(raw) > 20000 else random.randint(4, 6)
-    total = num_decoys + 1
-    real_pos = random.randint(1, total)
-    wrong_pos = (real_pos % total) + 1
+local function __push(v) __sp=__sp+1 __stack[__sp]=v end
+local function __pop() local v=__stack[__sp] __stack[__sp]=nil __sp=__sp-1 return v end
+local function __peek() return __stack[__sp] end
+local function __dec(enc,key)
+  local raw={}
+  for i=1,#enc do raw[i]=string.char(bit32.bxor(string.byte(enc,i),key[(i-1)%#key+1])) end
+  return table.concat(raw)
+end
 
-    shift_real = random.randint(1, 254)
-    rotate_real = random.randint(1, max(1, len(raw) - 1))
-    rotated = raw[rotate_real:] + raw[:rotate_real]
-    enc_real = bytes((b + shift_real + i) % 256 for i, b in enumerate(rotated))
+local __state=__sinit
+while __state~=0 do
+  local __st=__states[__state]
+  if not __st then break end
+  local __op=__st[1]
+  if __op==__LOADK__ then
+    local __v=__consts[__st[2]+1]
+    if type(__v)=="table" and __v.__str then __push(__dec(__v.payload,__v.key)) else __push(__v) end
+    __state=__st[4]
+  elseif __op==__LOADN__ then
+    __push(__env[__consts[__st[2]+1]]); __state=__st[4]
+  elseif __op==__STORE__ then
+    __env[__consts[__st[2]+1]]=__pop(); __state=__st[4]
+  elseif __op==__POP__ then
+    __pop(); __state=__st[4]
+  elseif __op==__ADD__ then
+    local b=__pop() local a=__pop() __push(a+b); __state=__st[4]
+  elseif __op==__SUB__ then
+    local b=__pop() local a=__pop() __push(a-b); __state=__st[4]
+  elseif __op==__MUL__ then
+    local b=__pop() local a=__pop() __push(a*b); __state=__st[4]
+  elseif __op==__DIV__ then
+    local b=__pop() local a=__pop() __push(a/b); __state=__st[4]
+  elseif __op==__MOD__ then
+    local b=__pop() local a=__pop() __push(a%b); __state=__st[4]
+  elseif __op==__EQ__ then
+    local b=__pop() local a=__pop() __push(a==b); __state=__st[4]
+  elseif __op==__NE__ then
+    local b=__pop() local a=__pop() __push(a~=b); __state=__st[4]
+  elseif __op==__LT__ then
+    local b=__pop() local a=__pop() __push(a<b); __state=__st[4]
+  elseif __op==__LE__ then
+    local b=__pop() local a=__pop() __push(a<=b); __state=__st[4]
+  elseif __op==__GT__ then
+    local b=__pop() local a=__pop() __push(a>b); __state=__st[4]
+  elseif __op==__GE__ then
+    local b=__pop() local a=__pop() __push(a>=b); __state=__st[4]
+  elseif __op==__NOT__ then
+    __push(not __pop()); __state=__st[4]
+  elseif __op==__NEG__ then
+    __push(-__pop()); __state=__st[4]
+  elseif __op==__AND__ then
+    local b=__pop() local a=__pop() __push(a and b); __state=__st[4]
+  elseif __op==__OR__ then
+    local b=__pop() local a=__pop() __push(a or b); __state=__st[4]
+  elseif __op==__CALL__ then
+    local __fnidx=__st[2] local __nargs=__st[3]
+    local __args={} for __i=__nargs,1,-1 do __args[__i]=__pop() end
+    local __fn=__consts[__fnidx+1]
+    local __r
+    if __fn=="print" then print(unpack(__args)) __r=nil
+    else local __g=_G[__fn]
+      if __g then __r=__g(unpack(__args)) else __r=nil end end
+    __push(__r); __state=__st[4]
+  elseif __op==__JMP__ then
+    __state=__st[5]
+  elseif __op==__JMPF__ then
+    __state=__pop() and __st[4] or __st[5]
+  elseif __op==__JMPF_SC__ then
+    __state=__peek() and __st[4] or __st[5]
+  elseif __op==__JMPT__ then
+    __state=__peek() and __st[5] or __st[4]
+  elseif __op==__RETURN__ then
+    break
+  elseif __op==__HALT__ then
+    break
+  elseif __op==__CHKENV__ then
+    local __cid=__st[2]
+    __CHECKS__
+    __state=__st[4]
+  elseif __op==__CHKTRAP__ then
+    local __n=__st[2]
+    if (__sp*(__sp+1))%2~=0 then break end
+    if (__n*(__n+1))%2~=0 then break end
+    if #__consts<0 then break end
+    if __consts[__n+1]==__consts then break end
+    __state=__st[4]
+  elseif __op==__NOP__ then
+    __state=__st[4]
+  else
+    __state=__st[4]
+  end
+end
+'''
 
-    lists = [enc_real]; shifts = [shift_real]; rotates = [rotate_real]
-    for _ in range(num_decoys):
-        dr = bytes(random.randint(0, 255) for _ in range(len(raw)))
-        sh = random.randint(1, 254)
-        ro = random.randint(0, max(0, len(raw) - 1))
-        rr = dr[ro:] + dr[:ro]
-        en = bytes((b + sh + i) % 256 for i, b in enumerate(rr))
-        lists.append(en); shifts.append(sh); rotates.append(ro)
+# ─── Bundler ────────────────────────────────────────────────────────────────
+def assemble_cff(comp, states, init_state, anti_tamper='hard'):
+    repl = {}
+    for name, oid in comp.op_id.items():
+        repl[f'__{name}__'] = str(oid)
+    repl['__STATES__'] = states_to_lua(states)
+    repl['__CONSTS__'] = consts_to_lua(comp)
+    repl['__INIT__'] = str(init_state)
+    repl['__CHECKS__'] = build_checks_chain()
+    if anti_tamper == 'hard':
+        repl['__ANTI_TAMPER__'] = ANTI_TAMPER_HARD
+    elif anti_tamper == 'soft':
+        repl['__ANTI_TAMPER__'] = ANTI_TAMPER_SOFT
+    else:
+        repl['__ANTI_TAMPER__'] = ''
+    repl['__ANTI_ENV__'] = ANTI_ENV_PREAMBLE
+    def sub(m): return repl.get(m.group(0), m.group(0))
+    return re.sub(r'__[A-Z_0-9]+__', sub, CFF_VM_TEMPLATE)
 
-    order = list(range(total)); random.shuffle(order)
-    lists = [lists[i] for i in order]
-    shifts = [shifts[i] for i in order]
-    rotates = [rotates[i] for i in order]
-    real_idx = order.index(0)
+def build_bundle(source, seed=0, min_size=23000, anti_tamper='hard'):
+    toks = lex(source)
+    ast = Parser(toks).parse()
+    comp = Compiler(seed)
+    comp.compile_block(ast)
+    comp.finish()
+    protected = inject_anti_env(comp)
+    rnd = random.Random(seed ^ 0xBEEF)
+    init_state, states = build_cff_states(protected, comp.op_id, rnd)
+    states = add_trampolines_and_decoys(states, comp.op_id, rnd)
+    out = assemble_cff(comp, states, init_state, anti_tamper)
+    out = format_lua_output(out, max_line=150)
+    full = WATERMARK + out
+    if len(full) < min_size:
+        gap = min_size - len(full)
+        nop = comp.op_id['NOP']
+        extra = dict(states)
+        real = list(states.keys())
+        for k in range(gap // 40 + 60):
+            did = 400000 + k
+            while did in extra: did += 1
+            extra[did] = (nop, 0, 0, rnd.choice(real), 0)
+        out = assemble_cff(comp, extra, init_state, anti_tamper)
+        out = format_lua_output(out, max_line=150)
+        full = WATERMARK + out
+    return full
 
-    lists_lua = "{" + ",".join(lua_byte_str(e) for e in lists) + "}"
-    shifts_lua = "{" + ",".join(str(s) for s in shifts) + "}"
-    rotates_lua = "{" + ",".join(str(r) for r in rotates) + "}"
-
-    n1 = random.randint(100, 9999); n2 = random.randint(100, 9999)
-    n3 = ((real_pos - 1 - n1 * n2) % total) + random.randint(1, 20) * total
-    idx_expr = f"(({n1}*{n2}+{n3})%{total})+1"
-
-    v_l, v_s, v_r, v_idx = rname(), rname(), rname(), rname()
-    v_ok, v_out, v_enc, v_sh, v_ro, v_i, v_b = [rname() for _ in range(7)]
-    v_ld, v_fn, v_o, v_N = rname(), rname(), rname(), rname()
-
-    checks = [
-        "(function() return type(game)=='userdata' end)()",
-        "(function() return type(typeof)=='function' and typeof(game)=='Instance' end)()",
-        "(function() local ok,p=pcall(function() return game:GetService('Players') end) if not ok or not p then return false end local ok2,lp=pcall(function() return p.LocalPlayer end) return ok2 and lp~=nil end)()",
-        "(function() local ok,rs=pcall(function() return game:GetService('RunService') end) if not ok or not rs then return false end local ok2,c=pcall(function() return rs:IsClient() end) return ok2 and c==true end)()",
-        "(function() return type(task)=='table' and type(task.spawn)=='function' end)()",
-        "(function() if type(debug)~='table' or type(debug.getinfo)~='function' then return false end local ok,i=pcall(debug.getinfo,1,'S') return ok and type(i)=='table' and type(i.source)=='string' end)()",
-        "(function() return type(string)=='table' and type(string.dump)=='function' end)()",
-        "(function() local ok,c=pcall(function() return type(coroutine)=='table' and coroutine.running() end) return ok and c~=nil end)()",
-    ]
-    random.shuffle(checks)
-
-    code = (f"local {v_l}={lists_lua} local {v_s}={shifts_lua} local {v_r}={rotates_lua} "
-            f"local {v_idx}={idx_expr} local {v_ok}=true ")
-    for chk in checks:
-        code += f"if not {chk} then {v_ok}=false {v_idx}={wrong_pos} end "
-
-    code += (f"local {v_out}='' local {v_enc}={v_l}[{v_idx}] local {v_sh}={v_s}[{v_idx}] local {v_ro}={v_r}[{v_idx}] "
-             f"if type({v_enc})=='string' and type({v_sh})=='number' and type({v_ro})=='number' then "
-             f"local {v_N}=#{v_enc} local {v_i}={v_N}-{v_ro} "
-             f"for k=1,{v_N} do {v_i}=({v_i}%{v_N})+1 "
-             f"{v_b}=(({v_by}({v_enc},{v_i})-{v_sh}-(k-1))%256) "
-             f"{v_out}={v_out}..{v_ch}({v_b}) end end "
-             f"{v_l}=nil {v_s}=nil {v_r}=nil {v_enc}=nil {v_sh}=nil {v_ro}=nil ")
-    code += (f"if {v_ok} and #{v_out}>0 then "
-             f"local {v_ld}=(type(loadstring)=='function' and loadstring) or (type(load)=='function' and load) or nil "
-             f"if {v_ld} then local {v_o},{v_fn}=pcall({v_ld},{v_out}) "
-             f"if {v_o} and type({v_fn})=='function' then {v_out}=nil {v_ld}=nil pcall({v_fn}) end end end ")
-    return code
-
-# ══════════ filler + CFG ══════════
-def build22kBlock(pool_tags, v_t, v_rt):
-    tbl = rname(); soup = [f"local {tbl}={{}}"]
-    while len("".join(soup)) < 2880:
-        tag = lua_quote(random.choice(pool_tags)); v = rname(); k = random.randint(1, 9999)
-        sval = "".join(random.choice(BASE36) for _ in range(random.randint(14, 34)))
-        guard = f"if {v_t}({v_rt})=='table' and {v_rt}[{tag}]~=true then return end "
-        soup.append(f"if {opaque_pred()} then {guard}local {v}='{sval}' {tbl}[{k}]={v} end ")
-    soup.append(f"{tbl}=nil ")
-    return "".join(soup)
-
-def flatten_control_flow(statements, v_t):
-    if not statements: return ""
-    s, d, f = rname(), rname(), rname()
-    states = [random.randint(1000, 99999) for _ in range(len(statements) + 1)]
-    idxs = list(range(len(statements))); random.shuffle(idxs)
-    end = states[-1]; m = {}
-    for pos, si in enumerate(idxs):
-        m[states[pos]] = (statements[si], states[pos + 1] if pos + 1 < len(idxs) else end)
-    entries = [f"[{sid}]=function() {stmt} {s}={nxt} end" for sid, (stmt, nxt) in m.items()]
-    return (f"local {s}={states[0]} local {d}={{{','.join(entries)}}} "
-            f"while {s}~={end} do local {f}={d}[{s}] if {v_t}({f})=='function' then {f}() else {s}={end} end end {d}=nil ")
-
-def get_extra_protections(pool_tags):
-    s_mt = frag_str_no_xor("locked"); s_chk = frag_str_no_xor("a")
-    checks = "\n".join(
-        f'if type(getgenv)=="function" then local _o,_g=pcall(getgenv) if _o and type(_g)=="table" and _g[{lua_quote(t)}]~=true and (type(_G)~="table" or _G[{lua_quote(t)}]~=true) then return end end'
-        for t in pool_tags
-    )
-    return f"""if type(pcall)=="function" then pcall(function()
-{checks}
-if math.floor(1.5)~=1 then return end
-if string.len({s_chk})~=1 then return end
-local t=setmetatable({{}},{{__metatable={s_mt}}})
-if getmetatable(t)~={s_mt} then return end
-end) end"""
-
-# ══════════ wrapper + validacion ══════════
-def wrap_final_code(code, pool_tags):
-    v_fn, v_run, v_g, v_init, v_chk = [rname() for _ in range(5)]
-    v_root, v_gv = rname(), rname()
-    g_key = frag_str_no_xor("_G"); gv_key = frag_str_no_xor("getgenv")
-    hk_pat = frag_str_no_xor("^function: 0x0000")
-    pool_init = " ".join(
-        f"if type({v_root})=='table' then {v_root}[{lua_quote(t)}]=true end if type(_G)=='table' then _G[{lua_quote(t)}]=true end "
-        for t in pool_tags)
-    pool_checks = " ".join(
-        f"if (type({v_root})~='table' or {v_root}[{lua_quote(t)}]~=true) and (type(_G)~='table' or _G[{lua_quote(t)}]~=true) then return false end "
-        for t in pool_tags)
-    resolve = (f"local {v_root}=nil local {v_gv}=(type(getgenv)=='function' and getgenv) or nil "
-               f"if type({v_gv})=='function' then local _o,_g=pcall({v_gv}) if _o and type(_g)=='table' then {v_root}=_g end end "
-               f"if type({v_root})~='table' then {v_root}=(type(_G)=='table' and type(_G[{g_key}])=='table' and _G[{g_key}]) or _G end ")
-    wrapper = (f"local {v_g}=false "
-               f"local function {v_init}() {resolve} {pool_init} end "
-               f"local function {v_chk}() {resolve} {pool_checks} "
-               f"if type(debug)=='table' and type(debug.gethook)=='function' then local _o,_h=pcall(debug.gethook) if _o and _h~=nil then return false end end "
-               f"if type(print)=='function' and type(tostring)=='function' then local _o,_p=pcall(tostring,print) if _o and type(_p)=='string' and _p:match({hk_pat}) then return false end end "
-               f"return true end "
-               f"local function {v_fn}() if {v_g} then return end {v_g}=true {v_init}() if not {v_chk}() then return end {code} end "
-               f"local {v_run}=function() if type({v_fn})=='function' then return {v_fn}() end end "
-               f"if type({v_run})=='function' then {v_run}() end")
-    return minify(wrapper)
-
-def validate_generated_lua(code):
-    dp = db = dc = 0
-    for k, v in tokenize(code):
-        if k == "sym":
-            if v == "(": dp += 1
-            elif v == ")": dp -= 1
-            elif v == "[": db += 1
-            elif v == "]": db -= 1
-            elif v == "{": dc += 1
-            elif v == "}": dc -= 1
-    if dp or db or dc: raise ValueError(f"Unbalanced: ()={dp} []={db} {{}}={dc}")
-
-# ══════════ orchestrator ══════════
-def obfuscate(src, seed=0, repeat_22k=2):
-    if not src: src = 'print("empty")'
-    random.seed(seed)
-    v_t, v_ch, v_by, v_rp, v_tc, v_ti, v_rt, v_dt = [rname() for _ in range(8)]
-    pool_tags = [generate_pool_tag() for _ in range(POOL_COUNT)]
-    pool_list_lua = "{" + ",".join(lua_quote(t) for t in pool_tags) + "}"
-
-    # 1. Strip macros
-    src = strip_luavm_macros(src)
-    src = apply_moonveil_style_macros(src)
-    # 2. Compress long strings, minify, rename, obfuscate
-    src = compress_long_strings(src)
-    src = minify(src)
-    protected = {v_t, v_ch, v_by, v_rp, v_tc, v_ti, v_rt, v_dt}
-    src = obfuscate_identifiers(src, protected)
-    src = obfuscate_strings_and_numbers(src, encrypt_strings=True, obfuscate_nums=True)
-
-    # 3. Layers
-    bootstrap = build_bootstrap_helpers(v_t, v_ch, v_by, v_rp, v_tc, v_ti, v_rt, v_dt)
-    exec_gate = minify(build_executor_gate())
-    at25ms = build_25ms_anti_tamper()       # ← NUEVO: 25ms anti-tamper (comprimido)
-    env_log = minify(build_anti_env_logger())
-    anti_dump = minify(build_anti_dump())
-    watermark = minify(build_watermark())
-    anti_tamper = minify(build_anti_tamper_core(pool_list_lua))
-    extra = minify(get_extra_protections(pool_tags))
-    reg_stmts = [
-        f"if {v_t}({v_rt})=='table' then {v_rt}[{lua_quote(t)}]=true end if type(_G)=='table' then _G[{lua_quote(t)}]=true end"
-        for t in pool_tags
-    ]
-    flatten_reg = flatten_control_flow(reg_stmts, v_t)
-    filler = "".join(build22kBlock(pool_tags, v_t, v_rt) for _ in range(max(1, repeat_22k)))
-    payload_layer = build_payload_layer(src, v_ch, v_by)
-
-    # 4. Pipeline: gate → 25ms anti-tamper → env → dump → pools → filler → tamper → payload
-    final = (bootstrap + watermark + exec_gate + at25ms + env_log + anti_dump +
-             flatten_reg + extra + filler + anti_tamper + payload_layer)
-    wrapped = wrap_final_code(minify(final), pool_tags)
-    result = HEADER + wrapped
-    validate_generated_lua(result)
-    return result
-
+# ─── CLI ────────────────────────────────────────────────────────────────────
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("input", nargs="?"); ap.add_argument("-o", "--output", default="out.lua")
-    ap.add_argument("--seed", type=int, default=0); ap.add_argument("--repeat-22k", type=int, default=2)
-    ap.add_argument("--heartbeat-demo", action="store_true")
-    args, _ = ap.parse_known_args()
-    try:
-        if args.heartbeat_demo or not args.input:
-            src = 'local RunService=game:GetService("RunService") local n=0 local c c=RunService.Heartbeat:Connect(function() n=n+1 if n>=5 then c:Disconnect() end end)'
-        else:
-            with open(args.input, encoding="utf-8") as f: src = f.read()
-        out = obfuscate(src, seed=args.seed, repeat_22k=args.repeat_22k)
-        with open(args.output, "w", encoding="utf-8") as f: f.write(out)
-        print(f"[OK] {len(src)} -> {len(out)} bytes")
-    except Exception as e:
-        print(f"[ERR] {e}", file=sys.stderr); return 1
-    return 0
+    ap.add_argument('input')
+    ap.add_argument('-o', '--output', default='obfuscated.lua')
+    ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--min-size', type=int, default=23000)
+    ap.add_argument('--anti-tamper', choices=['hard','soft','none'], default='hard')
+    ap.add_argument('--no-anti-tamper', action='store_true')
+    args = ap.parse_args()
+    mode = 'none' if args.no_anti_tamper else args.anti_tamper
+    with open(args.input, encoding='utf-8') as f:
+        src = f.read()
+    out = build_bundle(src, seed=args.seed, min_size=args.min_size, anti_tamper=mode)
+    with open(args.output, 'w', encoding='utf-8') as f:
+        f.write(out)
 
-if __name__ == "__main__":
-    sys.exit(main())
+if __name__ == '__main__':
+    main()
